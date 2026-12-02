@@ -106,6 +106,12 @@ _Avoid_: tool use (the provider's message block), action, step
 Serving the read-only part of the contract from a stopped Managed Instance's state volume, mounted read-only into a throwaway container of the same image.
 _Avoid_: cold read, docker cp
 
+## Invocation
+
+**Transport Failure**:
+A call that ended without a producer envelope: the consumer's timeout expired, or Docker itself failed (exit 125–127). For a mutation the outcome is ambiguous; a read may simply be sent again.
+_Avoid_: exec failure, timeout (as the general term)
+
 ## Conformance
 
 **Conformance Harness**:
