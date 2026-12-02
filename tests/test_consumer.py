@@ -927,14 +927,17 @@ def test_mutation_delayed_past_timeout_retries_then_reports_request_id(
     """A reply slower than the timeout is ambiguous; exhaustion prints the ID.
 
     The single staged reply sleeps past the timeout, so both attempts time
-    out with the same generated ID, and ``agentfleet`` exits non-zero with
-    the request ID for a ``command`` follow-up instead of resubmitting. The
-    count is asserted from the requests the fake did record: a fake killed
-    before it records still counts as a spent attempt.
+    out with the same generated ID, and ``agentfleet`` exits 6 with the
+    request ID for a ``command`` follow-up instead of resubmitting. The retry
+    count and the ID are asserted from ``agentfleet``'s own exhaustion
+    report, not from the fake's log: a fake killed before it records still
+    counts as a spent attempt. Whatever the fake did record must be the same
+    ``stop`` argv carrying the reported ID, so a resubmit with a new ID still
+    fails on a host fast enough to record.
     """
     placeholder = "req-PLACEHOLDER0002"
     slow = _stop_fixture(placeholder)
-    slow["delay_seconds"] = 2.0
+    slow["delay_seconds"] = 5.0
     env = _fixture_env(consumer_env, tmp_path, monkeypatch, ["identity"], {"stop-slow": slow})
     completed = _run_agentfleet(
         [
@@ -943,7 +946,7 @@ def test_mutation_delayed_past_timeout_retries_then_reports_request_id(
             "--expect-repo",
             "example-owner/example-repo",
             "--timeout",
-            "0.5",
+            "1.0",
             "--max-attempts",
             "2",
         ],
@@ -951,12 +954,22 @@ def test_mutation_delayed_past_timeout_retries_then_reports_request_id(
     )
 
     assert completed.returncode == 6
-    combined = completed.stdout.decode("utf-8") + completed.stderr.decode("utf-8")
+    stdout = completed.stdout.decode("utf-8")
+    stderr = completed.stderr.decode("utf-8")
+    assert "ambiguous outcome after 2 attempts" in stderr
+    match = re.search(r"^request_id: (\S+)", stdout, re.MULTILINE)
+    assert match is not None
+    reported = match.group(1)
+    assert re.search(documents.REQUEST_ID_PATTERN, reported) is not None
+    assert reported in stderr
+    doc = json.loads(stdout.splitlines()[0])
+    assert doc["error"]["details"] == {"request_id": reported, "attempts": 2}
     exec_argvs = _exec_argvs(_recorded(consumer_env))
     stops = [argv for argv in exec_argvs if argv[2:3] == ["stop"]]
     assert len(stops) <= 2
     assert all(argv == stops[0] for argv in stops)
-    assert "request_id: req-" in combined
+    for argv in stops:
+        assert argv[argv.index("--request-id") + 1] == reported
 
 
 def test_mutation_internal_not_stored_is_not_retried(
@@ -1484,16 +1497,20 @@ def test_attempts_export_stalled_stream_trips_the_progress_timeout(
 ) -> None:
     """A stalled export is retried as a Transport Failure within the budget.
 
-    The staged tar never streams a byte before the 0.2 s progress timeout, so
+    The staged tar never streams a byte before the progress timeout, so
     every attempt stalls: ``agentfleet`` refetches up to the default 3
     attempts, writes one retry line per retry to stderr, and exits 6 with the
-    unchanged ``client.exec_failed`` envelope.
+    unchanged ``client.exec_failed`` envelope. The attempt count is asserted
+    from the consumer's own stderr, not from the fake's log: a fake killed
+    before it records still counts as a spent attempt. Whatever the fake did
+    record must be the expected export argv, so a stray or repeated-beyond-
+    budget invocation still fails on a host fast enough to record.
     """
     tar_bytes = _export_tar_bytes("#43/1", {"events.jsonl": b"", "transcript.jsonl": b"seed\n"})
     fixture = _export_fixture("#43/1", tar_bytes)
-    fixture["delay_seconds"] = 2.0
+    fixture["delay_seconds"] = 5.0
     env = _export_env(consumer_env, tmp_path, monkeypatch, {"export-slow": fixture})
-    completed = _run_agentfleet(["attempts", "export", "web-1", "#43/1", "--timeout", "0.2"], env)
+    completed = _run_agentfleet(["attempts", "export", "web-1", "#43/1", "--timeout", "1.0"], env)
 
     assert completed.returncode == 6
     doc = json.loads(completed.stdout.decode("utf-8"))
@@ -1502,8 +1519,13 @@ def test_attempts_export_stalled_stream_trips_the_progress_timeout(
     assert doc["error"]["retryable"] is True
     stderr = completed.stderr.decode("utf-8")
     assert "transport failure" in stderr
+    assert "export stalled" in stderr
     assert "retrying (2/3)" in stderr
     assert "retrying (3/3)" in stderr
+    exec_argvs = _exec_argvs(_recorded(consumer_env))
+    exports = [argv for argv in exec_argvs if argv[2:4] == ["attempts", "export"]]
+    assert len(exports) <= 3
+    assert all(argv == ["--contract", "1", "attempts", "export", "#43/1"] for argv in exports)
 
 
 def test_attempts_export_unknown_id_relays_not_found(
