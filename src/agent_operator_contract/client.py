@@ -29,7 +29,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 from agent_operator_contract import CONTRACT_MAJOR, documents, shared
 
@@ -69,6 +69,17 @@ MAX_MUTATION_ATTEMPTS = 3
 EXPORT_MAX_ATTEMPTS = 3
 """Bounded refetches of a torn export stream (spec section 11.3)."""
 
+DEFAULT_MAX_ATTEMPTS = 3
+"""Bounded retries for one idempotent call on a Transport Failure (spec section 4).
+
+One configured number drives every retry loop: idempotent reads, discovery,
+Offline Read target inspection and export refetch. Mutations keep their own
+ambiguous-outcome retry with the same count.
+"""
+
+TRANSPORT_FAILURE_CODES = frozenset({"client.exec_failed", "client.docker_unavailable"})
+"""Client error codes that end a call without a producer envelope (spec section 4)."""
+
 EXPORT_CHUNK_SIZE = 65536
 """Read size for one streaming export chunk."""
 
@@ -104,6 +115,53 @@ def timeout_for(operation: str, override: float | None = None) -> float:
     if operation in ("attempts-export", "attempts_export"):
         return ATTEMPTS_EXPORT_TIMEOUT
     return MUTATION_TIMEOUT
+
+
+T = TypeVar("T")
+
+
+def is_transport_failure(exc: BaseException) -> bool:
+    """Decide whether ``exc`` is a Transport Failure: no producer envelope.
+
+    Only ``client.exec_failed`` and ``client.docker_unavailable`` qualify, and
+    only when retryable. Producer envelopes are never Transport Failures by
+    this rule — including ``retryable: true`` ones like
+    ``agent_unreachable`` — so they are relayed, never retried.
+    """
+    return isinstance(exc, ClientError) and exc.code in TRANSPORT_FAILURE_CODES and exc.retryable
+
+
+def run_with_retry(
+    func: Callable[[], T],
+    *,
+    max_attempts: int | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    on_retry: Callable[[ClientError, int, int], None] | None = None,
+    backoff_base: float = MUTATION_RETRY_BACKOFF_BASE,
+) -> T:
+    """Run ``func`` once, retrying a Transport Failure within the bound.
+
+    A :class:`ClientError` that :func:`is_transport_failure` accepts is
+    retried with backoff; any other exception — a definitive client error or
+    a bug — propagates at once. Producer envelopes never reach this loop as
+    exceptions (they are returned values at the call site), so they are never
+    retried here. When every attempt is a Transport Failure, the last failure
+    propagates unchanged. ``on_retry`` sees each retry as
+    ``(error, next_attempt, total_attempts)``.
+    """
+    attempts = max_attempts if max_attempts is not None else DEFAULT_MAX_ATTEMPTS
+    if attempts < 1:
+        attempts = 1
+    for attempt in range(1, attempts + 1):
+        try:
+            return func()
+        except ClientError as exc:
+            if not is_transport_failure(exc) or attempt >= attempts:
+                raise
+            if on_retry is not None:
+                on_retry(exc, attempt + 1, attempts)
+            sleep(backoff_base * (2.0 ** (attempt - 1)))
+    raise AssertionError("unreachable retry loop")  # pragma: no cover
 
 
 def is_ambiguous_envelope(envelope: dict[str, object]) -> bool:
@@ -810,6 +868,7 @@ class TornExportError(ClientError):
         )
         self.attempt_id = attempt_id
         self.attempts = attempts
+        self.detail = detail
 
 
 def _popen(
@@ -998,32 +1057,67 @@ def _drain_verified_export(
     attempt_id: str,
     effective_timeout: float,
     attempts: int,
+    *,
+    on_retry: Callable[[ClientError, int, int], None] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> tuple[dict[str, object], bytes]:
-    """Drain one export tar per attempt with torn-read refetch; return manifest and bytes.
+    """Drain one export tar per attempt with refetch; return manifest and bytes.
 
     Every drained tar is verified (size and ``sha256`` against its manifest)
     before it is trusted; a torn read of an unsealed archive is fetched again
-    within the bound. An envelope answered before streaming starts (for
-    example ``not_found``) raises :class:`ExportProducerError`; a tar that
-    stays torn raises :class:`TornExportError` and the caller discards the
-    output. Nothing is cached, so an unsealed moving snapshot is never
-    mistaken for a sealed archive.
+    within the bound, as is a Transport Failure (a stall, a timeout, or Docker
+    exit 125-127 with no envelope). An envelope answered before streaming
+    starts (for example ``not_found``) raises :class:`ExportProducerError`; a
+    tar that stays torn raises :class:`TornExportError` and the caller
+    discards the output. Nothing is cached, so an unsealed moving snapshot is
+    never mistaken for a sealed archive.
     """
+    if attempts < 1:
+        attempts = 1
     torn_detail: str | None = None
-    for _attempt in range(1, attempts + 1):
-        proc = make_proc()
-        data, _stderr = _drain_with_progress(proc, effective_timeout)
+    for attempt in range(1, attempts + 1):
+        try:
+            proc = make_proc()
+        except ClientError as exc:
+            if not is_transport_failure(exc) or attempt >= attempts:
+                raise
+            if on_retry is not None:
+                on_retry(exc, attempt + 1, attempts)
+            sleep(MUTATION_RETRY_BACKOFF_BASE * (2.0 ** (attempt - 1)))
+            continue
+        try:
+            data, _stderr = _drain_with_progress(proc, effective_timeout)
+        except ClientError as exc:
+            if not is_transport_failure(exc) or attempt >= attempts:
+                raise
+            if on_retry is not None:
+                on_retry(exc, attempt + 1, attempts)
+            sleep(MUTATION_RETRY_BACKOFF_BASE * (2.0 ** (attempt - 1)))
+            continue
         exit_code = proc.returncode if proc.returncode is not None else 1
         if exit_code != 0:
             envelope = _parse_export_envelope(data)
             if envelope is not None and envelope.get("ok") is False:
                 raise ExportProducerError(envelope, exit_code)
+            if 125 <= exit_code <= 127:
+                transport_exc = ExecFailedError(f"docker exited {exit_code} without an envelope")
+                if attempt >= attempts:
+                    raise transport_exc
+                if on_retry is not None:
+                    on_retry(transport_exc, attempt + 1, attempts)
+                sleep(MUTATION_RETRY_BACKOFF_BASE * (2.0 ** (attempt - 1)))
+                continue
             raise MalformedStdoutError(
                 f"export exited {exit_code} after streaming started; discarding the output"
             )
         manifest, torn_detail = _verify_export_stream(data, attempt_id)
         if torn_detail is None:
             return manifest, data
+        if attempt >= attempts:
+            break
+        if on_retry is not None:
+            on_retry(TornExportError(attempt_id, attempts, torn_detail), attempt + 1, attempts)
+        sleep(MUTATION_RETRY_BACKOFF_BASE * (2.0 ** (attempt - 1)))
     raise TornExportError(attempt_id, attempts, torn_detail or "sha256 mismatch")
 
 
@@ -1037,17 +1131,20 @@ def export_attempt(
     max_attempts: int | None = None,
     *,
     context: str | None = None,
+    on_retry: Callable[[ClientError, int, int], None] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, object]:
-    """Stream one ``attempts export`` tar to ``sink`` with torn-read refetch.
+    """Stream one ``attempts export`` tar to ``sink`` with refetch.
 
     The tar is drained with a progress timeout (``timeout``, default 30 s
     without bytes), the streamed ``manifest.json`` is read first and every
     file's size and ``sha256`` is verified as it streams. A torn read of an
     unsealed archive is fetched again up to ``max_attempts`` times (default
-    3); when every attempt is torn, raises :class:`TornExportError` and the
-    caller discards the output. The verified tar bytes reach ``sink`` exactly
-    once, only after verification. Nothing is cached, so an unsealed moving
-    snapshot is never mistaken for a sealed archive.
+    3), as is a Transport Failure (a stall, a timeout, or Docker exit 125-127
+    with no envelope); when every attempt fails, the last failure propagates
+    and the caller discards the output. The verified tar bytes reach ``sink``
+    exactly once, only after verification. Nothing is cached, so an unsealed
+    moving snapshot is never mistaken for a sealed archive.
 
     An envelope answered before streaming starts (for example ``not_found``)
     raises :class:`ExportProducerError` so the caller relays the producer
@@ -1066,6 +1163,8 @@ def export_attempt(
         attempt_id,
         effective_timeout,
         attempts,
+        on_retry=on_retry,
+        sleep=sleep,
     )
     if sink is not None:
         sink(data)
@@ -1082,11 +1181,13 @@ def export_attempt_offline(
     max_attempts: int | None = None,
     *,
     context: str | None = None,
+    on_retry: Callable[[ClientError, int, int], None] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, object]:
     """Stream one offline ``attempts export`` tar to ``sink`` (spec section 12).
 
-    The same torn-read refetch and verification as :func:`export_attempt`,
-    streamed through a ``docker run`` Offline Read instead of ``exec``.
+    The same refetch and verification as :func:`export_attempt`, streamed
+    through a ``docker run`` Offline Read instead of ``exec``.
     """
     wanted = list(paths) if paths else []
     argv = ["attempts", "export", attempt_id]
@@ -1101,6 +1202,8 @@ def export_attempt_offline(
         attempt_id,
         effective_timeout,
         attempts,
+        on_retry=on_retry,
+        sleep=sleep,
     )
     if sink is not None:
         sink(data)
