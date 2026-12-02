@@ -106,9 +106,9 @@ def _ls_document(fleet: client.Fleet) -> dict[str, object]:
     }
 
 
-def _run_ls(docker: str, use_json: bool) -> int:
+def _run_ls(docker: str, use_json: bool, context: str | None = None) -> int:
     try:
-        fleet = client.discover(docker)
+        fleet = client.discover(docker, context=context)
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     doc = _ls_document(fleet)
@@ -152,6 +152,7 @@ def _run_read(
     instance: client.Instance,
     agentctl_argv: list[str],
     timeout: float | None = None,
+    context: str | None = None,
 ) -> client.ExecResult:
     """Run one read: online ``exec`` when running, Offline Read ``run`` when stopped.
 
@@ -162,17 +163,17 @@ def _run_read(
     """
     if instance.state == "running":
         if timeout is None:
-            return client.invoke(docker, instance, agentctl_argv)
-        return client.invoke(docker, instance, agentctl_argv, timeout=timeout)
-    target = client.inspect_offline_target(docker, instance)
+            return client.invoke(docker, instance, agentctl_argv, context=context)
+        return client.invoke(docker, instance, agentctl_argv, timeout=timeout, context=context)
+    target = client.inspect_offline_target(docker, instance, context=context)
     if timeout is None:
-        return client.invoke_offline(docker, target, agentctl_argv)
-    return client.invoke_offline(docker, target, agentctl_argv, timeout=timeout)
+        return client.invoke_offline(docker, target, agentctl_argv, context=context)
+    return client.invoke_offline(docker, target, agentctl_argv, timeout=timeout, context=context)
 
 
-def _run_identity(docker: str, name: str, use_json: bool) -> int:
+def _run_identity(docker: str, name: str, use_json: bool, context: str | None = None) -> int:
     try:
-        fleet = client.discover(docker)
+        fleet = client.discover(docker, context=context)
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -182,7 +183,7 @@ def _run_identity(docker: str, name: str, use_json: bool) -> int:
     except client.DuplicateInstanceError as exc:
         return _print_client_error(exc, use_json, {"instance": name})
     try:
-        result = _run_read(docker, instance, ["identity"])
+        result = _run_read(docker, instance, ["identity"], context=context)
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -334,9 +335,9 @@ def _human_status(snapshot: object) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _run_status(docker: str, name: str, use_json: bool) -> int:
+def _run_status(docker: str, name: str, use_json: bool, context: str | None = None) -> int:
     try:
-        fleet = client.discover(docker)
+        fleet = client.discover(docker, context=context)
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -346,7 +347,7 @@ def _run_status(docker: str, name: str, use_json: bool) -> int:
     except client.DuplicateInstanceError as exc:
         return _print_client_error(exc, use_json, {"instance": name})
     try:
-        result = _run_read(docker, instance, ["status"])
+        result = _run_read(docker, instance, ["status"], context=context)
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -423,6 +424,7 @@ def _run_mutation(
     max_attempts: int | None = None,
     capability: str | None = None,
     argv_prefix: Sequence[str] | None = None,
+    context: str | None = None,
 ) -> int:
     """Submit a mutation after the identity precheck (spec section 5).
 
@@ -449,7 +451,7 @@ def _run_mutation(
         prefix = list(argv_prefix)
         effective_capability = capability
     try:
-        fleet = client.discover(docker)
+        fleet = client.discover(docker, context=context)
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -461,7 +463,7 @@ def _run_mutation(
     if instance.state != "running":
         return _print_client_error(client.InstanceStoppedError(name), use_json, {"instance": name})
     try:
-        identity_result = client.invoke(docker, instance, ["identity"])
+        identity_result = client.invoke(docker, instance, ["identity"], context=context)
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -490,6 +492,7 @@ def _run_mutation(
             sent_id,
             timeout=effective_timeout,
             max_attempts=effective_attempts,
+            context=context,
         )
     except client.AmbiguousMutationError as exc:
         return _print_ambiguous(exc, name, use_json)
@@ -607,6 +610,7 @@ def _run_attempts_export(
     paths: Sequence[str] | None,
     output: str | None,
     timeout: float | None,
+    context: str | None = None,
 ) -> int:
     """Stream one ``attempts export`` tar to a file or stdout (spec section 11.3).
 
@@ -617,7 +621,7 @@ def _run_attempts_export(
     that stays torn after the bounded refetch exits 7.
     """
     try:
-        fleet = client.discover(docker)
+        fleet = client.discover(docker, context=context)
     except client.ClientError as exc:
         return _print_client_error(exc, False)
     try:
@@ -636,9 +640,10 @@ def _run_attempts_export(
                 paths=paths,
                 sink=delivered.append,
                 timeout=timeout,
+                context=context,
             )
         else:
-            target = client.inspect_offline_target(docker, instance)
+            target = client.inspect_offline_target(docker, instance, context=context)
             client.export_attempt_offline(
                 docker,
                 target,
@@ -646,6 +651,7 @@ def _run_attempts_export(
                 paths=paths,
                 sink=delivered.append,
                 timeout=timeout,
+                context=context,
             )
     except client.ExportProducerError as exc:
         return _print_producer_failure(exc.envelope, exc.exit_code, False, b"")
@@ -667,10 +673,12 @@ def _run_attempts_export(
     return 0
 
 
-def _run_command(docker: str, name: str, request_id: str, use_json: bool) -> int:
+def _run_command(
+    docker: str, name: str, request_id: str, use_json: bool, context: str | None = None
+) -> int:
     """Relay one ``command <request-id>`` read (spec section 6.1)."""
     try:
-        fleet = client.discover(docker)
+        fleet = client.discover(docker, context=context)
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -680,7 +688,7 @@ def _run_command(docker: str, name: str, request_id: str, use_json: bool) -> int
     except client.DuplicateInstanceError as exc:
         return _print_client_error(exc, use_json, {"instance": name})
     try:
-        result = _run_read(docker, instance, ["command", request_id])
+        result = _run_read(docker, instance, ["command", request_id], context=context)
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -708,10 +716,11 @@ def _run_attempts_list(
     use_json: bool,
     limit: str | None = None,
     before: str | None = None,
+    context: str | None = None,
 ) -> int:
     """Relay ``attempts list`` (spec section 6.1)."""
     try:
-        fleet = client.discover(docker)
+        fleet = client.discover(docker, context=context)
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -726,7 +735,9 @@ def _run_attempts_list(
     if before is not None:
         argv += ["--before", before]
     try:
-        result = _run_read(docker, instance, argv, timeout=client.timeout_for("attempts-list"))
+        result = _run_read(
+            docker, instance, argv, timeout=client.timeout_for("attempts-list"), context=context
+        )
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -748,10 +759,16 @@ def _run_attempts_list(
     return result.exit_code
 
 
-def _run_attempts_show(docker: str, name: str, attempt_id: str, use_json: bool) -> int:
+def _run_attempts_show(
+    docker: str,
+    name: str,
+    attempt_id: str,
+    use_json: bool,
+    context: str | None = None,
+) -> int:
     """Relay ``attempts show`` (spec section 6.1)."""
     try:
-        fleet = client.discover(docker)
+        fleet = client.discover(docker, context=context)
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -766,6 +783,7 @@ def _run_attempts_show(docker: str, name: str, attempt_id: str, use_json: bool) 
             instance,
             ["attempts", "show", attempt_id],
             timeout=client.timeout_for("attempts-show"),
+            context=context,
         )
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
@@ -818,6 +836,31 @@ class _VersionAction(argparse.Action):
         parser.exit(0)
 
 
+def _add_docker_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the ``--docker`` and ``--context`` options to one subparser.
+
+    Both are accepted on every subcommand exactly like the global flags: the
+    flag wins, then the environment (``$AGENTFLEET_DOCKER`` /
+    ``$AGENTFLEET_CONTEXT``), then the default (``docker`` / unset).
+    """
+    parser.add_argument(
+        "--docker",
+        dest="docker",
+        default=None,
+        help="docker executable (flag wins, then $AGENTFLEET_DOCKER, then 'docker')",
+    )
+    parser.add_argument(
+        "--context",
+        dest="context",
+        default=None,
+        help=(
+            "Docker context (daemon) to query "
+            "(flag wins, then $AGENTFLEET_CONTEXT, then unset: "
+            "the Docker CLI decides)"
+        ),
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = _Parser(
         prog="agentfleet",
@@ -839,20 +882,30 @@ def _build_parser() -> argparse.ArgumentParser:
         "--docker",
         dest="global_docker",
         default=None,
-        help="docker executable (default: $AGENTFLEET_DOCKER or 'docker')",
+        help="docker executable (flag wins, then $AGENTFLEET_DOCKER, then 'docker')",
+    )
+    parser.add_argument(
+        "--context",
+        dest="global_context",
+        default=None,
+        help=(
+            "Docker context (daemon) to query "
+            "(flag wins, then $AGENTFLEET_CONTEXT, then unset: "
+            "the Docker CLI decides)"
+        ),
     )
     sub = parser.add_subparsers(dest="operation", required=True, metavar="<operation>")
     ls_parser = sub.add_parser("ls", help="list Fleet members from labels and state")
     ls_parser.add_argument("--json", dest="json", action="store_true")
-    ls_parser.add_argument("--docker", dest="docker", default=None)
+    _add_docker_arguments(ls_parser)
     id_parser = sub.add_parser("identity", help="relay one instance's identity")
     id_parser.add_argument("instance", help="instance name from the discovery labels")
     id_parser.add_argument("--json", dest="json", action="store_true")
-    id_parser.add_argument("--docker", dest="docker", default=None)
+    _add_docker_arguments(id_parser)
     status_parser = sub.add_parser("status", help="relay one instance's status snapshot")
     status_parser.add_argument("instance", help="instance name from the discovery labels")
     status_parser.add_argument("--json", dest="json", action="store_true")
-    status_parser.add_argument("--docker", dest="docker", default=None)
+    _add_docker_arguments(status_parser)
     stop_parser = sub.add_parser("stop", help="close one instance's intake (drain)")
     stop_parser.add_argument("instance", help="instance name from the discovery labels")
     stop_parser.add_argument(
@@ -866,7 +919,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="durable request ID (generated when omitted)",
     )
     stop_parser.add_argument("--json", dest="json", action="store_true")
-    stop_parser.add_argument("--docker", dest="docker", default=None)
+    _add_docker_arguments(stop_parser)
     stop_parser.add_argument(
         "--timeout",
         dest="timeout",
@@ -894,7 +947,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="durable request ID (generated when omitted)",
     )
     resume_parser.add_argument("--json", dest="json", action="store_true")
-    resume_parser.add_argument("--docker", dest="docker", default=None)
+    _add_docker_arguments(resume_parser)
     resume_parser.add_argument(
         "--timeout",
         dest="timeout",
@@ -925,7 +978,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="durable request ID (generated when omitted)",
     )
     stop_after_parser.add_argument("--json", dest="json", action="store_true")
-    stop_after_parser.add_argument("--docker", dest="docker", default=None)
+    _add_docker_arguments(stop_after_parser)
     stop_after_parser.add_argument(
         "--timeout",
         dest="timeout",
@@ -956,7 +1009,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="durable request ID (generated when omitted)",
     )
     next_issue_parser.add_argument("--json", dest="json", action="store_true")
-    next_issue_parser.add_argument("--docker", dest="docker", default=None)
+    _add_docker_arguments(next_issue_parser)
     next_issue_parser.add_argument(
         "--timeout",
         dest="timeout",
@@ -986,7 +1039,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="durable request ID (generated when omitted)",
     )
     handoff_parser.add_argument("--json", dest="json", action="store_true")
-    handoff_parser.add_argument("--docker", dest="docker", default=None)
+    _add_docker_arguments(handoff_parser)
     handoff_parser.add_argument(
         "--timeout",
         dest="timeout",
@@ -1017,7 +1070,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="durable request ID (generated when omitted)",
     )
     retry_parser.add_argument("--json", dest="json", action="store_true")
-    retry_parser.add_argument("--docker", dest="docker", default=None)
+    _add_docker_arguments(retry_parser)
     retry_parser.add_argument(
         "--timeout",
         dest="timeout",
@@ -1053,7 +1106,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="durable request ID (generated when omitted)",
     )
     release_parser.add_argument("--json", dest="json", action="store_true")
-    release_parser.add_argument("--docker", dest="docker", default=None)
+    _add_docker_arguments(release_parser)
     release_parser.add_argument(
         "--timeout",
         dest="timeout",
@@ -1083,7 +1136,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="durable request ID (generated when omitted)",
     )
     reset_parser.add_argument("--json", dest="json", action="store_true")
-    reset_parser.add_argument("--docker", dest="docker", default=None)
+    _add_docker_arguments(reset_parser)
     reset_parser.add_argument(
         "--timeout",
         dest="timeout",
@@ -1104,7 +1157,7 @@ def _build_parser() -> argparse.ArgumentParser:
     command_parser.add_argument("instance", help="instance name from the discovery labels")
     command_parser.add_argument("request_id", help="durable request ID of the command")
     command_parser.add_argument("--json", dest="json", action="store_true")
-    command_parser.add_argument("--docker", dest="docker", default=None)
+    _add_docker_arguments(command_parser)
     attempts_parser = sub.add_parser(
         "attempts", help="browse Attempt Archives (list, show, export)"
     )
@@ -1117,12 +1170,12 @@ def _build_parser() -> argparse.ArgumentParser:
         list_parser.add_argument("--limit", dest="limit", default=None)
         list_parser.add_argument("--before", dest="before", default=None)
         list_parser.add_argument("--json", dest="json", action="store_true")
-        list_parser.add_argument("--docker", dest="docker", default=None)
+        _add_docker_arguments(list_parser)
     show_parser = attempts_sub.add_parser("show", help="show one Attempt Archive")
     show_parser.add_argument("instance", help="instance name from the discovery labels")
     show_parser.add_argument("attempt_id", help="attempt ID of the archive")
     show_parser.add_argument("--json", dest="json", action="store_true")
-    show_parser.add_argument("--docker", dest="docker", default=None)
+    _add_docker_arguments(show_parser)
     export_parser = attempts_sub.add_parser(
         "export", help="stream one Attempt Archive as a tar (spec section 11.3)"
     )
@@ -1148,7 +1201,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="progress timeout in seconds without bytes (default: 30 s)",
     )
-    export_parser.add_argument("--docker", dest="docker", default=None)
+    _add_docker_arguments(export_parser)
     return parser
 
 
@@ -1158,12 +1211,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     use_json = bool(args.global_json or getattr(args, "json", False))
     docker = client.docker_bin(args.global_docker or getattr(args, "docker", None))
+    context = client.docker_context(args.global_context or getattr(args, "context", None))
     if args.operation == "ls":
-        return _run_ls(docker, use_json)
+        return _run_ls(docker, use_json, context)
     if args.operation == "identity":
-        return _run_identity(docker, str(args.instance), use_json)
+        return _run_identity(docker, str(args.instance), use_json, context)
     if args.operation == "status":
-        return _run_status(docker, str(args.instance), use_json)
+        return _run_status(docker, str(args.instance), use_json, context)
     if args.operation in ("stop", "resume"):
         timeout = getattr(args, "timeout", None)
         max_attempts = getattr(args, "max_attempts", None)
@@ -1176,6 +1230,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             use_json,
             timeout=float(timeout) if isinstance(timeout, (int, float)) else None,
             max_attempts=int(max_attempts) if isinstance(max_attempts, int) else None,
+            context=context,
         )
     if args.operation == "stop-after":
         timeout = getattr(args, "timeout", None)
@@ -1191,6 +1246,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_attempts=int(max_attempts) if isinstance(max_attempts, int) else None,
             capability="stop-after",
             argv_prefix=["stop", "--after", str(args.after)],
+            context=context,
         )
     if args.operation == "next-issue":
         timeout = getattr(args, "timeout", None)
@@ -1206,6 +1262,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_attempts=int(max_attempts) if isinstance(max_attempts, int) else None,
             capability="next-issue",
             argv_prefix=["next", "issue", str(args.issue)],
+            context=context,
         )
     if args.operation == "handoff":
         timeout = getattr(args, "timeout", None)
@@ -1221,6 +1278,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_attempts=int(max_attempts) if isinstance(max_attempts, int) else None,
             capability="operator-handoff",
             argv_prefix=["handoff", "now"],
+            context=context,
         )
     if args.operation == "recovery-retry":
         timeout = getattr(args, "timeout", None)
@@ -1236,6 +1294,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_attempts=int(max_attempts) if isinstance(max_attempts, int) else None,
             capability="recovery-retry",
             argv_prefix=["recovery", "retry", str(args.attempt_id)],
+            context=context,
         )
     if args.operation == "recovery-release":
         timeout = getattr(args, "timeout", None)
@@ -1257,6 +1316,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "--saved-at",
                 str(args.saved_at),
             ],
+            context=context,
         )
     if args.operation == "errors-reset":
         timeout = getattr(args, "timeout", None)
@@ -1272,17 +1332,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_attempts=int(max_attempts) if isinstance(max_attempts, int) else None,
             capability="errors-reset",
             argv_prefix=["errors", "reset"],
+            context=context,
         )
     if args.operation == "command":
-        return _run_command(docker, str(args.instance), str(args.request_id), use_json)
+        return _run_command(docker, str(args.instance), str(args.request_id), use_json, context)
     if args.operation == "attempts":
         attempts_op = str(getattr(args, "attempts_operation", ""))
         if attempts_op in ("ls", "list"):
             limit = args.limit if isinstance(getattr(args, "limit", None), str) else None
             before = args.before if isinstance(getattr(args, "before", None), str) else None
-            return _run_attempts_list(docker, str(args.instance), use_json, limit, before)
+            return _run_attempts_list(docker, str(args.instance), use_json, limit, before, context)
         if attempts_op == "show":
-            return _run_attempts_show(docker, str(args.instance), str(args.attempt_id), use_json)
+            return _run_attempts_show(
+                docker, str(args.instance), str(args.attempt_id), use_json, context
+            )
         if attempts_op == "export":
             paths = list(getattr(args, "paths", []) or [])
             output = getattr(args, "output", None)
@@ -1295,6 +1358,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 paths,
                 str(output) if isinstance(output, str) else None,
                 timeout,
+                context,
             )
     doc = client.ClientError("client.usage", f"unknown operation {args.operation!r}").document()
     sys.stdout.write(json.dumps(doc, sort_keys=True) + "\n")

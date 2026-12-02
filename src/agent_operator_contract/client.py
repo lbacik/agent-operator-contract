@@ -42,6 +42,7 @@ ONEOFF_LABEL = "com.docker.compose.oneoff"
 AGENTCTL_PATH = "/usr/local/bin/agentctl"
 
 DOCKER_ENV_VAR = "AGENTFLEET_DOCKER"
+CONTEXT_ENV_VAR = "AGENTFLEET_CONTEXT"
 DEFAULT_TIMEOUT = 10.0
 
 CLIENT_CONTRACT = shared.CONTRACT_VERSION
@@ -157,6 +158,8 @@ def invoke_mutation_with_retry(
     max_attempts: int | None = None,
     backoff_base: float = MUTATION_RETRY_BACKOFF_BASE,
     sleep: Callable[[float], None] = time.sleep,
+    *,
+    context: str | None = None,
 ) -> tuple[ExecResult, dict[str, object]]:
     """Run one mutation, retrying ambiguous outcomes with the same ID and payload.
 
@@ -177,7 +180,9 @@ def invoke_mutation_with_retry(
         attempts = 1
     for attempt in range(1, attempts + 1):
         try:
-            exec_result = invoke(docker, instance, agentctl_argv, timeout=effective_timeout)
+            exec_result = invoke(
+                docker, instance, agentctl_argv, timeout=effective_timeout, context=context
+            )
             envelope = interpret(exec_result)
         except ExecFailedError as exc:
             if attempt < attempts:
@@ -387,10 +392,37 @@ def docker_bin(configured: str | None = None) -> str:
     return "docker"
 
 
-def _run_docker(docker: str, args: list[str], timeout: float) -> subprocess.CompletedProcess[bytes]:
+def docker_context(configured: str | None = None) -> str | None:
+    """Return the Docker context: explicit flag, env, then unset.
+
+    An empty flag value or an empty ``AGENTFLEET_CONTEXT`` counts as unset,
+    matching how :func:`docker_bin` treats an empty ``AGENTFLEET_DOCKER``.
+    When unset, the Docker CLI decides the daemon itself.
+    """
+    if configured:
+        return configured
+    env = os.environ.get(CONTEXT_ENV_VAR)
+    if env:
+        return env
+    return None
+
+
+def _context_prefix(context: str | None) -> list[str]:
+    """Return the global Docker argv prefix selecting ``context``."""
+    if context:
+        return ["--context", context]
+    return []
+
+
+def _run_docker(
+    docker: str,
+    args: list[str],
+    timeout: float,
+    context: str | None = None,
+) -> subprocess.CompletedProcess[bytes]:
     try:
         return subprocess.run(
-            [docker, *args],
+            [docker, *_context_prefix(context), *args],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=timeout,
@@ -433,7 +465,7 @@ def _state_of(entry: dict[str, object], container_id: str) -> str:
     return "unknown:" + container_id[:12]
 
 
-def discover(docker: str, timeout: float = DEFAULT_TIMEOUT) -> Fleet:
+def discover(docker: str, timeout: float = DEFAULT_TIMEOUT, *, context: str | None = None) -> Fleet:
     """List the Fleet through ``docker ps`` and ``docker inspect``.
 
     Only containers carrying the contract label are members; Compose one-off
@@ -445,6 +477,7 @@ def discover(docker: str, timeout: float = DEFAULT_TIMEOUT) -> Fleet:
         docker,
         ["ps", "-a", "--filter", f"label={CONTRACT_LABEL}", "--format", "{{.ID}}"],
         timeout,
+        context=context,
     )
     if ps.returncode != 0:
         raise DockerUnavailableError(
@@ -455,7 +488,7 @@ def discover(docker: str, timeout: float = DEFAULT_TIMEOUT) -> Fleet:
     ]
     if not ids:
         return Fleet(instances=(), duplicates=frozenset())
-    inspect = _run_docker(docker, ["inspect", *ids], timeout)
+    inspect = _run_docker(docker, ["inspect", *ids], timeout, context=context)
     if inspect.returncode != 0:
         raise DockerUnavailableError(
             f"docker inspect exited {inspect.returncode}: "
@@ -579,7 +612,11 @@ def _mounts_of(entry: dict[str, Any]) -> tuple[VolumeMount, ...]:
 
 
 def inspect_offline_target(
-    docker: str, instance: Instance, timeout: float = DEFAULT_TIMEOUT
+    docker: str,
+    instance: Instance,
+    timeout: float = DEFAULT_TIMEOUT,
+    *,
+    context: str | None = None,
 ) -> OfflineTarget:
     """Build the Offline Read target from a fresh ``docker inspect``.
 
@@ -588,7 +625,7 @@ def inspect_offline_target(
     returned target carries the image ID, every volume and bind mount and
     the exec user for the ``docker run`` argv.
     """
-    completed = _run_docker(docker, ["inspect", instance.container_id], timeout)
+    completed = _run_docker(docker, ["inspect", instance.container_id], timeout, context=context)
     if completed.returncode != 0:
         raise DockerUnavailableError(
             f"docker inspect exited {completed.returncode}: "
@@ -640,6 +677,8 @@ def invoke_offline(
     target: OfflineTarget,
     agentctl_argv: list[str],
     timeout: float = DEFAULT_TIMEOUT,
+    *,
+    context: str | None = None,
 ) -> ExecResult:
     """Run one Offline Read exactly as spec section 3.2.
 
@@ -647,7 +686,9 @@ def invoke_offline(
     by :func:`offline_docker_argv`); the reply is interpreted with
     :func:`interpret` exactly like an online read.
     """
-    completed = _run_docker(docker, offline_docker_argv(target, agentctl_argv), timeout)
+    completed = _run_docker(
+        docker, offline_docker_argv(target, agentctl_argv), timeout, context=context
+    )
     return ExecResult(
         exit_code=completed.returncode,
         stdout=completed.stdout,
@@ -669,6 +710,8 @@ def invoke(
     instance: Instance,
     agentctl_argv: list[str],
     timeout: float = DEFAULT_TIMEOUT,
+    *,
+    context: str | None = None,
 ) -> ExecResult:
     """Run one online operation exactly as spec section 3.1.
 
@@ -685,7 +728,7 @@ def invoke(
         str(CONTRACT_MAJOR),
         *agentctl_argv,
     ]
-    completed = _run_docker(docker, argv, timeout)
+    completed = _run_docker(docker, argv, timeout, context=context)
     return ExecResult(
         exit_code=completed.returncode,
         stdout=completed.stdout,
@@ -769,7 +812,12 @@ class TornExportError(ClientError):
         self.attempts = attempts
 
 
-def _popen(docker: str, instance: Instance, agentctl_argv: list[str]) -> subprocess.Popen[bytes]:
+def _popen(
+    docker: str,
+    instance: Instance,
+    agentctl_argv: list[str],
+    context: str | None = None,
+) -> subprocess.Popen[bytes]:
     """Start ``agentctl`` with piped stdout exactly as spec section 3.1."""
     argv = [
         "exec",
@@ -783,7 +831,7 @@ def _popen(docker: str, instance: Instance, agentctl_argv: list[str]) -> subproc
     ]
     try:
         return subprocess.Popen(
-            [docker, *argv],
+            [docker, *_context_prefix(context), *argv],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -926,12 +974,15 @@ def _verify_export_stream(data: bytes, attempt_id: str) -> tuple[dict[str, objec
 
 
 def _popen_offline(
-    docker: str, target: OfflineTarget, agentctl_argv: list[str]
+    docker: str,
+    target: OfflineTarget,
+    agentctl_argv: list[str],
+    context: str | None = None,
 ) -> subprocess.Popen[bytes]:
     """Start an offline ``attempts export`` with piped stdout (spec section 3.2)."""
     try:
         return subprocess.Popen(
-            [docker, *offline_docker_argv(target, agentctl_argv)],
+            [docker, *_context_prefix(context), *offline_docker_argv(target, agentctl_argv)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -984,6 +1035,8 @@ def export_attempt(
     sink: Callable[[bytes], object] | None = None,
     timeout: float | None = None,
     max_attempts: int | None = None,
+    *,
+    context: str | None = None,
 ) -> dict[str, object]:
     """Stream one ``attempts export`` tar to ``sink`` with torn-read refetch.
 
@@ -1009,7 +1062,10 @@ def export_attempt(
     if attempts < 1:
         attempts = 1
     manifest, data = _drain_verified_export(
-        lambda: _popen(docker, instance, argv), attempt_id, effective_timeout, attempts
+        lambda: _popen(docker, instance, argv, context=context),
+        attempt_id,
+        effective_timeout,
+        attempts,
     )
     if sink is not None:
         sink(data)
@@ -1024,6 +1080,8 @@ def export_attempt_offline(
     sink: Callable[[bytes], object] | None = None,
     timeout: float | None = None,
     max_attempts: int | None = None,
+    *,
+    context: str | None = None,
 ) -> dict[str, object]:
     """Stream one offline ``attempts export`` tar to ``sink`` (spec section 12).
 
@@ -1039,7 +1097,10 @@ def export_attempt_offline(
     if attempts < 1:
         attempts = 1
     manifest, data = _drain_verified_export(
-        lambda: _popen_offline(docker, target, argv), attempt_id, effective_timeout, attempts
+        lambda: _popen_offline(docker, target, argv, context=context),
+        attempt_id,
+        effective_timeout,
+        attempts,
     )
     if sink is not None:
         sink(data)
