@@ -80,6 +80,36 @@ CLI decide). When a context is set, every Docker invocation of the run targets
 it (`ps`/`inspect` discovery, `exec`, and Offline Read `run`); without one the
 invocations are unchanged.
 
+### Configuration
+
+Every subcommand accepts `--timeout <seconds>` and `--max-attempts <n>`:
+
+| Flag | Environment | Default (§3.3) |
+| --- | --- | --- |
+| `--timeout` | `$AGENTFLEET_TIMEOUT` (every operation; for mutations `$AGENTFLEET_MUTATION_TIMEOUT` wins when set) | discovery and `identity` 10 s, mutations 15 s, `attempts list`/`show` 15 s, export 30 s without progress |
+| `--max-attempts` | `$AGENTFLEET_MAX_ATTEMPTS` | 3 |
+
+Resolution order is flag, then the class-specific variable (today only
+`$AGENTFLEET_MUTATION_TIMEOUT`, for mutations), then `$AGENTFLEET_TIMEOUT`,
+then the §3.3 default. With no override each Docker call keeps its class
+default; once any override is set, that one effective value applies to every
+Docker call the command makes. A timeout bounds one Docker call, not the whole
+command.
+
+An idempotent Docker call that ends in a Transport Failure (`client.exec_failed`
+or `client.docker_unavailable`, i.e. no producer envelope) is retried within
+the `--max-attempts` budget with the same backoff as mutations, one line per
+retry on stderr; the mutation itself keeps its ambiguous-outcome retry, and
+`attempts export` refetches torn or stalled streams in the same loop. Producer
+envelopes — including `retryable: true` ones — are relayed, never retried. An
+unparsable or non-positive `AGENTFLEET_TIMEOUT` / `AGENTFLEET_MUTATION_TIMEOUT`,
+or a non-integer / non-positive `AGENTFLEET_MAX_ATTEMPTS`, is a `client.usage`
+error (exit 2) naming the variable.
+
+Note: `agentfleet`'s own `client.*` envelopes carry the contract version the
+client speaks (see `client-envelope.schema.json`), so their `contract` can
+differ from the producer's.
+
 ## Run the suites in CI
 
 ### Producer suite (engines)

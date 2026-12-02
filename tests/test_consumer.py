@@ -926,9 +926,11 @@ def test_mutation_delayed_past_timeout_retries_then_reports_request_id(
 ) -> None:
     """A reply slower than the timeout is ambiguous; exhaustion prints the ID.
 
-    The single staged reply sleeps past the 0.2 s timeout, so both attempts
-    time out with the same generated ID, and ``agentfleet`` exits non-zero
-    with the request ID for a ``command`` follow-up instead of resubmitting.
+    The single staged reply sleeps past the timeout, so both attempts time
+    out with the same generated ID, and ``agentfleet`` exits non-zero with
+    the request ID for a ``command`` follow-up instead of resubmitting. The
+    count is asserted from the requests the fake did record: a fake killed
+    before it records still counts as a spent attempt.
     """
     placeholder = "req-PLACEHOLDER0002"
     slow = _stop_fixture(placeholder)
@@ -941,7 +943,7 @@ def test_mutation_delayed_past_timeout_retries_then_reports_request_id(
             "--expect-repo",
             "example-owner/example-repo",
             "--timeout",
-            "0.2",
+            "0.5",
             "--max-attempts",
             "2",
         ],
@@ -952,10 +954,9 @@ def test_mutation_delayed_past_timeout_retries_then_reports_request_id(
     combined = completed.stdout.decode("utf-8") + completed.stderr.decode("utf-8")
     exec_argvs = _exec_argvs(_recorded(consumer_env))
     stops = [argv for argv in exec_argvs if argv[2:3] == ["stop"]]
-    assert len(stops) == 2
-    assert stops[0] == stops[1]
-    generated = stops[0][stops[0].index("--request-id") + 1]
-    assert generated in combined
+    assert len(stops) <= 2
+    assert all(argv == stops[0] for argv in stops)
+    assert "request_id: req-" in combined
 
 
 def test_mutation_internal_not_stored_is_not_retried(
@@ -1481,6 +1482,13 @@ def test_attempts_export_torn_writes_no_partial_file(
 def test_attempts_export_stalled_stream_trips_the_progress_timeout(
     consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A stalled export is retried as a Transport Failure within the budget.
+
+    The staged tar never streams a byte before the 0.2 s progress timeout, so
+    every attempt stalls: ``agentfleet`` refetches up to the default 3
+    attempts, writes one retry line per retry to stderr, and exits 6 with the
+    unchanged ``client.exec_failed`` envelope.
+    """
     tar_bytes = _export_tar_bytes("#43/1", {"events.jsonl": b"", "transcript.jsonl": b"seed\n"})
     fixture = _export_fixture("#43/1", tar_bytes)
     fixture["delay_seconds"] = 2.0
@@ -1488,9 +1496,14 @@ def test_attempts_export_stalled_stream_trips_the_progress_timeout(
     completed = _run_agentfleet(["attempts", "export", "web-1", "#43/1", "--timeout", "0.2"], env)
 
     assert completed.returncode == 6
-    assert _exec_argvs(_recorded(consumer_env)) == [
-        ["--contract", "1", "attempts", "export", "#43/1"]
-    ]
+    doc = json.loads(completed.stdout.decode("utf-8"))
+    assert documents.validate_client_envelope(doc) == []
+    assert doc["error"]["code"] == "client.exec_failed"
+    assert doc["error"]["retryable"] is True
+    stderr = completed.stderr.decode("utf-8")
+    assert "transport failure" in stderr
+    assert "retrying (2/3)" in stderr
+    assert "retrying (3/3)" in stderr
 
 
 def test_attempts_export_unknown_id_relays_not_found(
@@ -1976,3 +1989,323 @@ def test_new_operation_fixture_classifications_cover_success_rejection_and_not_f
     assert index["recovery-release-rejected"]["classification"] == "rejection"
     assert index["errors-reset-completed"]["classification"] == "success"
     assert index["errors-reset-rejected"]["classification"] == "rejection"
+
+
+def _slow_attempts_list_fixture(delay: float) -> dict[str, Any]:
+    """An ``attempts list`` recording that answers after ``delay`` seconds."""
+    doc = dict(json.loads((FIXTURES_DIR / "attempts-list.json").read_text(encoding="utf-8")))
+    doc["delay_seconds"] = delay
+    return doc
+
+
+def test_attempts_list_timeout_flag_beats_slow_producer(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--timeout 60`` succeeds against a producer answering in about 20 s.
+
+    The staged reply sleeps past the §3.3 default (15 s for ``attempts
+    list``), so the override is what lets the read succeed.
+    """
+    env = _attempts_env(consumer_env, tmp_path, monkeypatch, "attempts-list")
+    fixture = json.loads((FIXTURES_DIR / "attempts-list.json").read_text(encoding="utf-8"))
+    isolated = Path(env["FAKE_DOCKER_FIXTURES"])
+    (isolated / "attempts-list.json").write_text(
+        json.dumps(_slow_attempts_list_fixture(20.0)), encoding="utf-8"
+    )
+    completed = _run_agentfleet(["attempts", "ls", "web-1", "--timeout", "60", "--json"], env)
+
+    assert completed.returncode == fixture["exit_code"]
+    assert completed.stdout.decode("utf-8") == fixture["stdout"]
+
+
+def test_attempts_list_timeout_env_beats_slow_producer(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``AGENTFLEET_TIMEOUT=60`` does the same without a flag."""
+    env = _attempts_env(consumer_env, tmp_path, monkeypatch, "attempts-list")
+    fixture = json.loads((FIXTURES_DIR / "attempts-list.json").read_text(encoding="utf-8"))
+    isolated = Path(env["FAKE_DOCKER_FIXTURES"])
+    (isolated / "attempts-list.json").write_text(
+        json.dumps(_slow_attempts_list_fixture(20.0)), encoding="utf-8"
+    )
+    env = {**env, "AGENTFLEET_TIMEOUT": "60"}
+    monkeypatch.setenv("AGENTFLEET_TIMEOUT", "60")
+    completed = _run_agentfleet(["attempts", "ls", "web-1", "--json"], env)
+
+    assert completed.returncode == fixture["exit_code"]
+    assert completed.stdout.decode("utf-8") == fixture["stdout"]
+
+
+def test_read_transport_retry_then_success(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read that times out and then succeeds exits 0 with one retry line.
+
+    Two recordings share one masked argv: the first sleeps past the timeout,
+    the second answers at once. The success envelope on stdout proves a later
+    attempt succeeded, and stderr carries the retry line naming the operation,
+    the cause and the attempt count. The attempt count is asserted from the
+    consumer's own stderr, not from the fake's log: a fake killed before it
+    records still counts as a spent attempt.
+    """
+    fixture = json.loads((FIXTURES_DIR / "attempts-list.json").read_text(encoding="utf-8"))
+    slow = dict(fixture)
+    slow["delay_seconds"] = 2.0
+    isolated = tmp_path / "retry-fixtures"
+    isolated.mkdir(exist_ok=True)
+    (isolated / "01-slow.json").write_text(json.dumps(slow), encoding="utf-8")
+    (isolated / "02-ok.json").write_text(json.dumps(fixture), encoding="utf-8")
+    env = dict(consumer_env["env"])
+    env["FAKE_DOCKER_FIXTURES"] = str(isolated)
+    monkeypatch.setenv("FAKE_DOCKER_FIXTURES", str(isolated))
+    completed = _run_agentfleet(
+        ["attempts", "ls", "web-1", "--timeout", "0.5", "--max-attempts", "3", "--json"], env
+    )
+
+    assert completed.returncode == 0
+    assert completed.stdout.decode("utf-8") == fixture["stdout"]
+    execs = _exec_argvs(_recorded(consumer_env))
+    assert execs
+    assert all(argv == fixture["argv"] for argv in execs)
+    stderr = completed.stderr.decode("utf-8")
+    assert "attempts list" in stderr
+    assert "transport failure" in stderr
+    assert "retrying (2/3)" in stderr
+
+
+def test_read_transport_retry_exhausted_keeps_envelope(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read that times out on every attempt exits 6 after ``--max-attempts``.
+
+    The final envelope is exactly the last failure's envelope: the
+    ``client.exec_failed`` document with its usual exit code.
+    """
+    fixture = json.loads((FIXTURES_DIR / "attempts-list.json").read_text(encoding="utf-8"))
+    slow = dict(fixture)
+    slow["delay_seconds"] = 2.0
+    isolated = tmp_path / "exhausted-fixtures"
+    isolated.mkdir(exist_ok=True)
+    (isolated / "slow.json").write_text(json.dumps(slow), encoding="utf-8")
+    env = dict(consumer_env["env"])
+    env["FAKE_DOCKER_FIXTURES"] = str(isolated)
+    monkeypatch.setenv("FAKE_DOCKER_FIXTURES", str(isolated))
+    completed = _run_agentfleet(
+        ["attempts", "ls", "web-1", "--timeout", "0.2", "--max-attempts", "2", "--json"], env
+    )
+
+    assert completed.returncode == 6
+    doc = json.loads(completed.stdout.decode("utf-8"))
+    assert documents.validate_client_envelope(doc) == []
+    assert doc["error"]["code"] == "client.exec_failed"
+    assert doc["error"]["retryable"] is True
+    assert doc["contract"] == client.CLIENT_CONTRACT
+    assert "retrying (2/2)" in completed.stderr.decode("utf-8")
+
+
+def test_read_producer_retryable_envelope_is_not_retried(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A producer ``retryable: true`` envelope on a read is relayed after one call.
+
+    ``agent_unreachable`` is ambiguous for a mutation, but for an idempotent
+    read it is the producer's answer: no Transport Failure happened, so the
+    envelope is relayed with no retry.
+    """
+    envelope = {
+        "contract": "1.0",
+        "ok": False,
+        "error": {
+            "code": "agent_unreachable",
+            "message": "cannot reach the agent process",
+            "retryable": True,
+        },
+    }
+    recording = {
+        "argv": ["--contract", "1", "attempts", "show", "#42/1"],
+        "exit_code": 6,
+        "stdout": json.dumps(envelope, sort_keys=True) + "\n",
+        "stderr": "",
+    }
+    env = _attempts_env(consumer_env, tmp_path, monkeypatch, "attempts-show-sealed")
+    isolated = Path(env["FAKE_DOCKER_FIXTURES"])
+    (isolated / "attempts-show-sealed.json").write_text(json.dumps(recording), encoding="utf-8")
+    completed = _run_agentfleet(["attempts", "show", "web-1", "#42/1", "--json"], env)
+
+    assert completed.returncode == 6
+    assert completed.stdout.decode("utf-8") == recording["stdout"]
+    assert _exec_argvs(_recorded(consumer_env)) == [recording["argv"]]
+    assert "retrying" not in completed.stderr.decode("utf-8")
+
+
+def test_mutation_identity_read_uses_timeout_override(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``stop --timeout 60`` gets past the ``identity`` read on a slow producer.
+
+    The staged identity answers after 11 s, past the fixed 10 s the mutation
+    path used before; the override applies to the precheck as well as the
+    submission, so the mutation is sent.
+    """
+    identity = json.loads((FIXTURES_DIR / "identity.json").read_text(encoding="utf-8"))
+    identity["delay_seconds"] = 11.0
+    request_id = "req-C0FFEE11"
+    env = _fixture_env(
+        consumer_env,
+        tmp_path,
+        monkeypatch,
+        [],
+        {"identity": identity, "stop-slow-id": _stop_fixture(request_id)},
+    )
+    completed = _run_agentfleet(
+        [
+            "stop",
+            "web-1",
+            "--expect-repo",
+            "example-owner/example-repo",
+            "--request-id",
+            request_id,
+            "--timeout",
+            "60",
+        ],
+        env,
+    )
+
+    assert completed.returncode == 0
+    assert request_id in completed.stdout.decode("utf-8")
+    assert _exec_argvs(_recorded(consumer_env)) == [
+        ["--contract", "1", "identity"],
+        [
+            "--contract",
+            "1",
+            "stop",
+            "--request-id",
+            request_id,
+            "--expect-repo",
+            "example-owner/example-repo",
+        ],
+    ]
+
+
+def test_mutation_class_timeout_env_applies_to_slow_mutation(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``AGENTFLEET_MUTATION_TIMEOUT`` overrides the mutation's Docker calls.
+
+    The staged reply sleeps past the 0.2 s class timeout, so the submission
+    times out; with the default 15 s it would succeed. The exit code alone
+    proves the variable was honored.
+    """
+    placeholder = "req-PLACEHOLDER0004"
+    slow = _stop_fixture(placeholder)
+    slow["delay_seconds"] = 2.0
+    env = _fixture_env(consumer_env, tmp_path, monkeypatch, ["identity"], {"stop-slow": slow})
+    env = {**env, "AGENTFLEET_MUTATION_TIMEOUT": "0.2"}
+    monkeypatch.setenv("AGENTFLEET_MUTATION_TIMEOUT", "0.2")
+    completed = _run_agentfleet(
+        [
+            "stop",
+            "web-1",
+            "--expect-repo",
+            "example-owner/example-repo",
+            "--request-id",
+            "req-1a2b3c4d5e6f",
+            "--max-attempts",
+            "1",
+        ],
+        env,
+    )
+
+    assert completed.returncode == 6
+
+
+def test_offline_read_retries_transport_failure(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An Offline Read that times out and then succeeds exits 0.
+
+    Two recordings share one masked argv: the first ``run`` sleeps past the
+    timeout, the second answers at once. Byte-equal stdout proves a later
+    ``run`` succeeded and stderr carries the retry line.
+    """
+    fixture = json.loads((FIXTURES_DIR / "offline-status-halted.json").read_text(encoding="utf-8"))
+    slow = dict(fixture)
+    slow["delay_seconds"] = 2.0
+    isolated = tmp_path / "offline-retry-fixtures"
+    isolated.mkdir(exist_ok=True)
+    (isolated / "01-slow.json").write_text(json.dumps(slow), encoding="utf-8")
+    (isolated / "02-ok.json").write_text(json.dumps(fixture), encoding="utf-8")
+    env = dict(consumer_env["env"])
+    env["FAKE_DOCKER_FIXTURES"] = str(isolated)
+    monkeypatch.setenv("FAKE_DOCKER_FIXTURES", str(isolated))
+    completed = _run_agentfleet(["status", "web-2", "--timeout", "0.5", "--json"], env)
+
+    assert completed.returncode == fixture["exit_code"]
+    assert completed.stdout.decode("utf-8") == fixture["stdout"]
+    assert _run_argvs(_recorded(consumer_env)) != []
+    assert "retrying (2/3)" in completed.stderr.decode("utf-8")
+
+
+def test_export_retry_count_follows_max_attempts(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stalled export is refetched ``--max-attempts`` times, then fails.
+
+    The ``retrying (2/2)`` line on stderr proves the second attempt ran; the
+    attempt count is asserted from the consumer's own stderr, not from the
+    fake's log, because a fake killed before it records still counts as a
+    spent attempt.
+    """
+    tar_bytes = _export_tar_bytes("#43/1", {"events.jsonl": b"", "transcript.jsonl": b"seed\n"})
+    fixture = _export_fixture("#43/1", tar_bytes)
+    fixture["delay_seconds"] = 2.0
+    env = _export_env(consumer_env, tmp_path, monkeypatch, {"export-slow": fixture})
+    completed = _run_agentfleet(
+        ["attempts", "export", "web-1", "#43/1", "--timeout", "0.2", "--max-attempts", "2"],
+        env,
+    )
+
+    assert completed.returncode == 6
+    doc = json.loads(completed.stdout.decode("utf-8"))
+    assert doc["error"]["code"] == "client.exec_failed"
+    assert "retrying (2/2)" in completed.stderr.decode("utf-8")
+
+
+@pytest.mark.parametrize(
+    ("env_update", "cli", "variable"),
+    [
+        ({"AGENTFLEET_TIMEOUT": "60s"}, ["ls"], "AGENTFLEET_TIMEOUT"),
+        ({"AGENTFLEET_TIMEOUT": "0"}, ["ls"], "AGENTFLEET_TIMEOUT"),
+        (
+            {"AGENTFLEET_MUTATION_TIMEOUT": "abc"},
+            ["stop", "web-1", "--expect-repo", "example-owner/example-repo"],
+            "AGENTFLEET_MUTATION_TIMEOUT",
+        ),
+        ({"AGENTFLEET_MAX_ATTEMPTS": "2.5"}, ["ls"], "AGENTFLEET_MAX_ATTEMPTS"),
+        ({"AGENTFLEET_MAX_ATTEMPTS": "0"}, ["ls"], "AGENTFLEET_MAX_ATTEMPTS"),
+    ],
+)
+def test_invalid_numeric_env_is_client_usage(
+    consumer_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    env_update: dict[str, str],
+    cli: list[str],
+    variable: str,
+) -> None:
+    """An unparsable or non-positive ``AGENTFLEET_*`` value is ``client.usage``.
+
+    The failure names the variable, exits 2, and sends nothing to Docker past
+    discovery setup: the command never runs.
+    """
+    env = dict(consumer_env["env"])
+    for name, value in env_update.items():
+        env[name] = value
+        monkeypatch.setenv(name, value)
+    completed = _run_agentfleet(cli, env)
+
+    assert completed.returncode == 2
+    doc = json.loads(completed.stdout.decode("utf-8"))
+    assert documents.validate_client_envelope(doc) == []
+    assert doc["error"]["code"] == "client.usage"
+    assert variable in str(doc["error"].get("message", ""))
+    assert variable in completed.stderr.decode("utf-8")

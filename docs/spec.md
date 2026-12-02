@@ -91,6 +91,8 @@ The image ID and the volume mounts are taken from `docker inspect` of the stoppe
 | `attempts list`, `attempts show` | answer within 5 s | 15 s |
 | `attempts export` | start streaming within 5 s | no total bound; 30 s without progress |
 
+These consumer timeouts are defaults that a consumer MAY let the operator override per call (for example a flag or an environment variable); an override bounds one Docker call, not the whole command.
+
 A consumer timeout is an ambiguous outcome for a mutation (§8.4).
 
 ## 4. Reply envelope, errors and exit codes
@@ -127,7 +129,7 @@ Every operation except a successful `attempts export` writes **exactly one JSON 
 | 6 | `agent_unreachable` | The CLI could not reach the engine process. For a mutation the outcome is **ambiguous**. | true |
 | 7 | `internal` | The engine answered but could not serve the request. For a mutation, ambiguous unless `details.stored: false`. | true |
 
-Exit codes 125, 126 and 127 belong to Docker (daemon error, not executable, not found) and are transport failures for the consumer; for a mutation they are ambiguous. A consumer MUST decide on `error.code`, using the exit code only as a coarse class and as a fallback when stdout is not a valid envelope.
+Exit codes 125, 126 and 127 belong to Docker (daemon error, not executable, not found) and are transport failures for the consumer; for a mutation they are ambiguous. A consumer MUST decide on `error.code`, using the exit code only as a coarse class and as a fallback when stdout is not a valid envelope. A consumer MAY resend an idempotent read after a Transport Failure (a `client.exec_failed` or `client.docker_unavailable` with no producer envelope); producer envelopes, including `retryable: true` ones, are relayed, never retried by this rule. A consumer's own `client.*` envelopes carry the contract version the client speaks (see `client-envelope.schema.json`), so their `contract` can differ from the producer's.
 
 ### 4.1 Check order
 

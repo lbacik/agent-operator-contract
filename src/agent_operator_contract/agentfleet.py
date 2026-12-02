@@ -27,9 +27,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, NoReturn
 
 from agent_operator_contract import CONTRACT_MAJOR, client, documents, shared
@@ -38,37 +39,125 @@ LS_VERSION = 1
 
 MUTATION_TIMEOUT_ENV_VAR = "AGENTFLEET_MUTATION_TIMEOUT"
 MAX_ATTEMPTS_ENV_VAR = "AGENTFLEET_MAX_ATTEMPTS"
+TIMEOUT_ENV_VAR = "AGENTFLEET_TIMEOUT"
 
 
-def _env_number(name: str) -> float | None:
-    """Read a number from the environment, or ``None`` when missing or unparsable."""
+def _parse_timeout_env(name: str) -> float | None:
+    """Read seconds from the environment, or ``None`` when unset.
+
+    Raises :class:`client.ClientError` (``client.usage``) naming the variable
+    when the value is not a finite positive number of seconds.
+    """
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return None
+    text = raw.strip()
     try:
-        return float(raw.strip())
+        value = float(text)
     except ValueError:
+        raise client.ClientError(
+            "client.usage", f"invalid {name}={text!r}: must be a number of seconds"
+        ) from None
+    if not math.isfinite(value) or value <= 0:
+        raise client.ClientError(
+            "client.usage", f"invalid {name}={text!r}: must be a positive number of seconds"
+        )
+    return value
+
+
+def _parse_max_attempts_env() -> int | None:
+    """Read the retry budget from the environment, or ``None`` when unset.
+
+    Raises :class:`client.ClientError` (``client.usage``) naming the variable
+    when the value is not a positive integer.
+    """
+    raw = os.environ.get(MAX_ATTEMPTS_ENV_VAR)
+    if raw is None or not raw.strip():
         return None
+    text = raw.strip()
+    try:
+        value = int(text, 10)
+    except ValueError:
+        raise client.ClientError(
+            "client.usage", f"invalid {MAX_ATTEMPTS_ENV_VAR}={text!r}: must be a positive integer"
+        ) from None
+    if value < 1:
+        raise client.ClientError(
+            "client.usage", f"invalid {MAX_ATTEMPTS_ENV_VAR}={text!r}: must be a positive integer"
+        )
+    return value
 
 
-def _mutation_timeout(override: float | None) -> float | None:
-    """Resolve the mutation timeout: CLI flag, env var, then the §3.3 default."""
-    if override is not None:
+def _resolve_timeout(override: float | None, *, mutation: bool = False) -> float | None:
+    """Resolve one command's timeout: flag, class env var, general env var.
+
+    Returns the single effective value for every Docker call the command
+    makes, or ``None`` when no override is set (each call keeps its §3.3
+    class default). A non-positive flag is ignored, like
+    :func:`client.timeout_for` ignores a non-positive override. Raises
+    ``client.usage`` naming the variable when a consulted environment value
+    is invalid.
+    """
+    if override is not None and math.isfinite(override) and override > 0:
         return override
-    value = _env_number(MUTATION_TIMEOUT_ENV_VAR)
-    if value is not None and value > 0:
-        return value
-    return None
+    if mutation:
+        class_value = _parse_timeout_env(MUTATION_TIMEOUT_ENV_VAR)
+        if class_value is not None:
+            return class_value
+    return _parse_timeout_env(TIMEOUT_ENV_VAR)
 
 
-def _mutation_max_attempts(override: int | None) -> int | None:
-    """Resolve the bounded retry count: CLI flag, env var, then the default."""
+def _resolve_max_attempts(override: int | None) -> int:
+    """Resolve the retry budget: flag, then ``AGENTFLEET_MAX_ATTEMPTS``, then 3.
+
+    A flag below 1 is clamped to 1, matching the client retry loops. Raises
+    ``client.usage`` naming the variable when the environment value is not a
+    positive integer.
+    """
     if override is not None:
-        return override
-    value = _env_number(MAX_ATTEMPTS_ENV_VAR)
-    if value is not None and value >= 1 and value.is_integer():
-        return int(value)
-    return None
+        return override if override >= 1 else 1
+    env_value = _parse_max_attempts_env()
+    if env_value is not None:
+        return env_value
+    return client.DEFAULT_MAX_ATTEMPTS
+
+
+def _retry_notice(operation: str, exc: client.ClientError, next_attempt: int, total: int) -> None:
+    """Write one retry line to stderr; stdout is untouched (spec section 4)."""
+    if isinstance(exc, client.TornExportError):
+        sys.stderr.write(
+            f"agentfleet: {operation}: torn read ({exc.detail}), "
+            f"retrying ({next_attempt}/{total})\n"
+        )
+    else:
+        sys.stderr.write(
+            f"agentfleet: {operation}: transport failure ({exc.message}), "
+            f"retrying ({next_attempt}/{total})\n"
+        )
+    sys.stderr.flush()
+
+
+def _on_transport_retry(
+    operation: str,
+) -> Callable[[client.ClientError, int, int], None]:
+    """Build the ``on_retry`` callback that reports one command's retries."""
+    return lambda exc, next_attempt, total: _retry_notice(operation, exc, next_attempt, total)
+
+
+def _discover(
+    docker: str,
+    *,
+    timeout: float,
+    max_attempts: int,
+    operation: str,
+    context: str | None,
+) -> client.Fleet:
+    """List the Fleet, retrying a Transport Failure within the shared budget."""
+    return client.run_with_retry(
+        lambda: client.discover(docker, timeout, context=context),
+        max_attempts=max_attempts,
+        on_retry=_on_transport_retry(operation),
+    )
 
 
 def _client_error_document(error: client.ClientError) -> dict[str, object]:
@@ -106,9 +195,19 @@ def _ls_document(fleet: client.Fleet) -> dict[str, object]:
     }
 
 
-def _run_ls(docker: str, use_json: bool, context: str | None = None) -> int:
+def _run_ls(
+    docker: str,
+    use_json: bool,
+    context: str | None = None,
+    *,
+    timeout_override: float | None = None,
+    max_attempts: int = client.DEFAULT_MAX_ATTEMPTS,
+) -> int:
+    timeout = timeout_override if timeout_override is not None else client.DEFAULT_TIMEOUT
     try:
-        fleet = client.discover(docker, context=context)
+        fleet = _discover(
+            docker, timeout=timeout, max_attempts=max_attempts, operation="ls", context=context
+        )
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     doc = _ls_document(fleet)
@@ -151,29 +250,62 @@ def _run_read(
     docker: str,
     instance: client.Instance,
     agentctl_argv: list[str],
-    timeout: float | None = None,
+    *,
+    timeout: float,
+    max_attempts: int,
+    operation: str,
     context: str | None = None,
 ) -> client.ExecResult:
-    """Run one read: online ``exec`` when running, Offline Read ``run`` when stopped.
+    """Run one read with Transport Failure retries: online ``exec`` when running.
 
-    A stopped instance is re-inspected for its Offline Read target; when the
-    container runs after all the read is refused. Raises
-    :class:`client.ClientError` when the target cannot be built or the
-    transport fails.
+    A stopped instance is re-inspected for its Offline Read target and read
+    through ``run`` instead; when the container runs after all the read is
+    refused. Each idempotent Docker call of the read is retried on its own
+    within the shared budget, and a successful earlier call is not repeated.
+    Raises :class:`client.ClientError` when the target cannot be built or the
+    transport keeps failing.
     """
+    notify = _on_transport_retry(operation)
     if instance.state == "running":
-        if timeout is None:
-            return client.invoke(docker, instance, agentctl_argv, context=context)
-        return client.invoke(docker, instance, agentctl_argv, timeout=timeout, context=context)
-    target = client.inspect_offline_target(docker, instance, context=context)
-    if timeout is None:
-        return client.invoke_offline(docker, target, agentctl_argv, context=context)
-    return client.invoke_offline(docker, target, agentctl_argv, timeout=timeout, context=context)
+        return client.run_with_retry(
+            lambda: client.invoke(
+                docker, instance, agentctl_argv, timeout=timeout, context=context
+            ),
+            max_attempts=max_attempts,
+            on_retry=notify,
+        )
+    target = client.run_with_retry(
+        lambda: client.inspect_offline_target(docker, instance, timeout=timeout, context=context),
+        max_attempts=max_attempts,
+        on_retry=notify,
+    )
+    return client.run_with_retry(
+        lambda: client.invoke_offline(
+            docker, target, agentctl_argv, timeout=timeout, context=context
+        ),
+        max_attempts=max_attempts,
+        on_retry=notify,
+    )
 
 
-def _run_identity(docker: str, name: str, use_json: bool, context: str | None = None) -> int:
+def _run_identity(
+    docker: str,
+    name: str,
+    use_json: bool,
+    context: str | None = None,
+    *,
+    timeout_override: float | None = None,
+    max_attempts: int = client.DEFAULT_MAX_ATTEMPTS,
+) -> int:
+    timeout = timeout_override if timeout_override is not None else client.READ_TIMEOUT
     try:
-        fleet = client.discover(docker, context=context)
+        fleet = _discover(
+            docker,
+            timeout=timeout_override if timeout_override is not None else client.DEFAULT_TIMEOUT,
+            max_attempts=max_attempts,
+            operation="identity",
+            context=context,
+        )
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -183,7 +315,15 @@ def _run_identity(docker: str, name: str, use_json: bool, context: str | None = 
     except client.DuplicateInstanceError as exc:
         return _print_client_error(exc, use_json, {"instance": name})
     try:
-        result = _run_read(docker, instance, ["identity"], context=context)
+        result = _run_read(
+            docker,
+            instance,
+            ["identity"],
+            timeout=timeout,
+            max_attempts=max_attempts,
+            operation="identity",
+            context=context,
+        )
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -335,9 +475,24 @@ def _human_status(snapshot: object) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _run_status(docker: str, name: str, use_json: bool, context: str | None = None) -> int:
+def _run_status(
+    docker: str,
+    name: str,
+    use_json: bool,
+    context: str | None = None,
+    *,
+    timeout_override: float | None = None,
+    max_attempts: int = client.DEFAULT_MAX_ATTEMPTS,
+) -> int:
+    timeout = timeout_override if timeout_override is not None else client.READ_TIMEOUT
     try:
-        fleet = client.discover(docker, context=context)
+        fleet = _discover(
+            docker,
+            timeout=timeout_override if timeout_override is not None else client.DEFAULT_TIMEOUT,
+            max_attempts=max_attempts,
+            operation="status",
+            context=context,
+        )
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -347,7 +502,15 @@ def _run_status(docker: str, name: str, use_json: bool, context: str | None = No
     except client.DuplicateInstanceError as exc:
         return _print_client_error(exc, use_json, {"instance": name})
     try:
-        result = _run_read(docker, instance, ["status"], context=context)
+        result = _run_read(
+            docker,
+            instance,
+            ["status"],
+            timeout=timeout,
+            max_attempts=max_attempts,
+            operation="status",
+            context=context,
+        )
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -420,8 +583,9 @@ def _run_mutation(
     expect_repo: str,
     request_id: str | None,
     use_json: bool,
-    timeout: float | None = None,
-    max_attempts: int | None = None,
+    *,
+    timeout_override: float | None = None,
+    max_attempts: int = client.DEFAULT_MAX_ATTEMPTS,
     capability: str | None = None,
     argv_prefix: Sequence[str] | None = None,
     context: str | None = None,
@@ -451,7 +615,13 @@ def _run_mutation(
         prefix = list(argv_prefix)
         effective_capability = capability
     try:
-        fleet = client.discover(docker, context=context)
+        fleet = _discover(
+            docker,
+            timeout=timeout_override if timeout_override is not None else client.DEFAULT_TIMEOUT,
+            max_attempts=max_attempts,
+            operation=operation,
+            context=context,
+        )
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -463,7 +633,17 @@ def _run_mutation(
     if instance.state != "running":
         return _print_client_error(client.InstanceStoppedError(name), use_json, {"instance": name})
     try:
-        identity_result = client.invoke(docker, instance, ["identity"], context=context)
+        identity_result = client.run_with_retry(
+            lambda: client.invoke(
+                docker,
+                instance,
+                ["identity"],
+                timeout=timeout_override if timeout_override is not None else client.READ_TIMEOUT,
+                context=context,
+            ),
+            max_attempts=max_attempts,
+            on_retry=_on_transport_retry(operation),
+        )
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -482,16 +662,14 @@ def _run_mutation(
         return _print_client_error(exc, use_json)
     sent_id = request_id if request_id is not None else client.new_request_id()
     argv = [*prefix, "--request-id", sent_id, "--expect-repo", expect_repo]
-    effective_timeout = _mutation_timeout(timeout)
-    effective_attempts = _mutation_max_attempts(max_attempts)
     try:
         mutation, envelope = client.invoke_mutation_with_retry(
             docker,
             instance,
             argv,
             sent_id,
-            timeout=effective_timeout,
-            max_attempts=effective_attempts,
+            timeout=timeout_override,
+            max_attempts=max_attempts,
             context=context,
         )
     except client.AmbiguousMutationError as exc:
@@ -609,7 +787,9 @@ def _run_attempts_export(
     attempt_id: str,
     paths: Sequence[str] | None,
     output: str | None,
-    timeout: float | None,
+    *,
+    timeout_override: float | None = None,
+    max_attempts: int = client.DEFAULT_MAX_ATTEMPTS,
     context: str | None = None,
 ) -> int:
     """Stream one ``attempts export`` tar to a file or stdout (spec section 11.3).
@@ -618,10 +798,18 @@ def _run_attempts_export(
     ``sha256`` verification passes, so a torn read never leaves a partial
     file behind. A producer envelope answered before streaming starts (for
     example ``not_found``) is relayed with its own exit code; a torn export
-    that stays torn after the bounded refetch exits 7.
+    that stays torn after the bounded refetch exits 7. A Transport Failure
+    (stall, timeout, Docker exit 125-127) is refetched within the same shared
+    retry budget.
     """
     try:
-        fleet = client.discover(docker, context=context)
+        fleet = _discover(
+            docker,
+            timeout=timeout_override if timeout_override is not None else client.DEFAULT_TIMEOUT,
+            max_attempts=max_attempts,
+            operation="attempts export",
+            context=context,
+        )
     except client.ClientError as exc:
         return _print_client_error(exc, False)
     try:
@@ -631,6 +819,7 @@ def _run_attempts_export(
     except client.DuplicateInstanceError as exc:
         return _print_client_error(exc, False, {"instance": name})
     delivered: list[bytes] = []
+    notify = _on_transport_retry("attempts export")
     try:
         if instance.state == "running":
             client.export_attempt(
@@ -639,19 +828,34 @@ def _run_attempts_export(
                 attempt_id,
                 paths=paths,
                 sink=delivered.append,
-                timeout=timeout,
+                timeout=timeout_override,
+                max_attempts=max_attempts,
                 context=context,
+                on_retry=notify,
             )
         else:
-            target = client.inspect_offline_target(docker, instance, context=context)
+            target = client.run_with_retry(
+                lambda: client.inspect_offline_target(
+                    docker,
+                    instance,
+                    timeout=timeout_override
+                    if timeout_override is not None
+                    else client.DEFAULT_TIMEOUT,
+                    context=context,
+                ),
+                max_attempts=max_attempts,
+                on_retry=notify,
+            )
             client.export_attempt_offline(
                 docker,
                 target,
                 attempt_id,
                 paths=paths,
                 sink=delivered.append,
-                timeout=timeout,
+                timeout=timeout_override,
+                max_attempts=max_attempts,
                 context=context,
+                on_retry=notify,
             )
     except client.ExportProducerError as exc:
         return _print_producer_failure(exc.envelope, exc.exit_code, False, b"")
@@ -674,11 +878,25 @@ def _run_attempts_export(
 
 
 def _run_command(
-    docker: str, name: str, request_id: str, use_json: bool, context: str | None = None
+    docker: str,
+    name: str,
+    request_id: str,
+    use_json: bool,
+    context: str | None = None,
+    *,
+    timeout_override: float | None = None,
+    max_attempts: int = client.DEFAULT_MAX_ATTEMPTS,
 ) -> int:
     """Relay one ``command <request-id>`` read (spec section 6.1)."""
+    timeout = timeout_override if timeout_override is not None else client.READ_TIMEOUT
     try:
-        fleet = client.discover(docker, context=context)
+        fleet = _discover(
+            docker,
+            timeout=timeout_override if timeout_override is not None else client.DEFAULT_TIMEOUT,
+            max_attempts=max_attempts,
+            operation="command",
+            context=context,
+        )
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -688,7 +906,15 @@ def _run_command(
     except client.DuplicateInstanceError as exc:
         return _print_client_error(exc, use_json, {"instance": name})
     try:
-        result = _run_read(docker, instance, ["command", request_id], context=context)
+        result = _run_read(
+            docker,
+            instance,
+            ["command", request_id],
+            timeout=timeout,
+            max_attempts=max_attempts,
+            operation="command",
+            context=context,
+        )
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -717,10 +943,20 @@ def _run_attempts_list(
     limit: str | None = None,
     before: str | None = None,
     context: str | None = None,
+    *,
+    timeout_override: float | None = None,
+    max_attempts: int = client.DEFAULT_MAX_ATTEMPTS,
 ) -> int:
     """Relay ``attempts list`` (spec section 6.1)."""
+    timeout = timeout_override if timeout_override is not None else client.ATTEMPTS_LIST_TIMEOUT
     try:
-        fleet = client.discover(docker, context=context)
+        fleet = _discover(
+            docker,
+            timeout=timeout_override if timeout_override is not None else client.DEFAULT_TIMEOUT,
+            max_attempts=max_attempts,
+            operation="attempts list",
+            context=context,
+        )
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -736,7 +972,13 @@ def _run_attempts_list(
         argv += ["--before", before]
     try:
         result = _run_read(
-            docker, instance, argv, timeout=client.timeout_for("attempts-list"), context=context
+            docker,
+            instance,
+            argv,
+            timeout=timeout,
+            max_attempts=max_attempts,
+            operation="attempts list",
+            context=context,
         )
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
@@ -765,10 +1007,20 @@ def _run_attempts_show(
     attempt_id: str,
     use_json: bool,
     context: str | None = None,
+    *,
+    timeout_override: float | None = None,
+    max_attempts: int = client.DEFAULT_MAX_ATTEMPTS,
 ) -> int:
     """Relay ``attempts show`` (spec section 6.1)."""
+    timeout = timeout_override if timeout_override is not None else client.ATTEMPTS_SHOW_TIMEOUT
     try:
-        fleet = client.discover(docker, context=context)
+        fleet = _discover(
+            docker,
+            timeout=timeout_override if timeout_override is not None else client.DEFAULT_TIMEOUT,
+            max_attempts=max_attempts,
+            operation="attempts show",
+            context=context,
+        )
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
     try:
@@ -782,7 +1034,9 @@ def _run_attempts_show(
             docker,
             instance,
             ["attempts", "show", attempt_id],
-            timeout=client.timeout_for("attempts-show"),
+            timeout=timeout,
+            max_attempts=max_attempts,
+            operation="attempts show",
             context=context,
         )
     except client.ClientError as exc:
@@ -861,6 +1115,54 @@ def _add_docker_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_timeout_arguments(parser: argparse.ArgumentParser, *, timeout_help: str) -> None:
+    """Add ``--timeout`` and ``--max-attempts`` to one subparser.
+
+    ``timeout_help`` names the §3.3 class default the flag overrides; the
+    flag wins, then the environment (``$AGENTFLEET_TIMEOUT``, and for
+    mutations ``$AGENTFLEET_MUTATION_TIMEOUT`` first), then that default.
+    The timeout bounds one Docker call, not the whole command; an idempotent
+    call that ends in a Transport Failure is retried within the shared
+    ``--max-attempts`` budget.
+    """
+    parser.add_argument(
+        "--timeout",
+        dest="timeout",
+        type=float,
+        default=None,
+        help=timeout_help,
+    )
+    parser.add_argument(
+        "--max-attempts",
+        dest="max_attempts",
+        type=int,
+        default=None,
+        help=(
+            "bounded retries for an ambiguous mutation or a Transport Failure "
+            "(flag wins, then $AGENTFLEET_MAX_ATTEMPTS, then 3 attempts)"
+        ),
+    )
+
+
+_READ_TIMEOUT_HELP = (
+    "consumer timeout in seconds for one Docker call "
+    "(flag wins, then $AGENTFLEET_TIMEOUT, then the §3.3 default of 10 s)"
+)
+_ATTEMPTS_READ_TIMEOUT_HELP = (
+    "consumer timeout in seconds for one Docker call "
+    "(flag wins, then $AGENTFLEET_TIMEOUT, then the §3.3 default of 15 s)"
+)
+_MUTATION_TIMEOUT_HELP = (
+    "consumer timeout in seconds for one Docker call "
+    "(flag wins, then $AGENTFLEET_MUTATION_TIMEOUT, then $AGENTFLEET_TIMEOUT, "
+    "then the §3.3 default of 15 s)"
+)
+_EXPORT_TIMEOUT_HELP = (
+    "progress timeout in seconds without bytes "
+    "(flag wins, then $AGENTFLEET_TIMEOUT, then the §3.3 default of 30 s)"
+)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = _Parser(
         prog="agentfleet",
@@ -898,14 +1200,17 @@ def _build_parser() -> argparse.ArgumentParser:
     ls_parser = sub.add_parser("ls", help="list Fleet members from labels and state")
     ls_parser.add_argument("--json", dest="json", action="store_true")
     _add_docker_arguments(ls_parser)
+    _add_timeout_arguments(ls_parser, timeout_help=_READ_TIMEOUT_HELP)
     id_parser = sub.add_parser("identity", help="relay one instance's identity")
     id_parser.add_argument("instance", help="instance name from the discovery labels")
     id_parser.add_argument("--json", dest="json", action="store_true")
     _add_docker_arguments(id_parser)
+    _add_timeout_arguments(id_parser, timeout_help=_READ_TIMEOUT_HELP)
     status_parser = sub.add_parser("status", help="relay one instance's status snapshot")
     status_parser.add_argument("instance", help="instance name from the discovery labels")
     status_parser.add_argument("--json", dest="json", action="store_true")
     _add_docker_arguments(status_parser)
+    _add_timeout_arguments(status_parser, timeout_help=_READ_TIMEOUT_HELP)
     stop_parser = sub.add_parser("stop", help="close one instance's intake (drain)")
     stop_parser.add_argument("instance", help="instance name from the discovery labels")
     stop_parser.add_argument(
@@ -920,20 +1225,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     stop_parser.add_argument("--json", dest="json", action="store_true")
     _add_docker_arguments(stop_parser)
-    stop_parser.add_argument(
-        "--timeout",
-        dest="timeout",
-        type=float,
-        default=None,
-        help="consumer timeout in seconds (default: §3.3 class default, 15 s for mutations)",
-    )
-    stop_parser.add_argument(
-        "--max-attempts",
-        dest="max_attempts",
-        type=int,
-        default=None,
-        help="bounded retries for an ambiguous mutation (default: 3 attempts)",
-    )
+    _add_timeout_arguments(stop_parser, timeout_help=_MUTATION_TIMEOUT_HELP)
     resume_parser = sub.add_parser("resume", help="reopen one instance's intake")
     resume_parser.add_argument("instance", help="instance name from the discovery labels")
     resume_parser.add_argument(
@@ -948,20 +1240,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     resume_parser.add_argument("--json", dest="json", action="store_true")
     _add_docker_arguments(resume_parser)
-    resume_parser.add_argument(
-        "--timeout",
-        dest="timeout",
-        type=float,
-        default=None,
-        help="consumer timeout in seconds (default: §3.3 class default, 15 s for mutations)",
-    )
-    resume_parser.add_argument(
-        "--max-attempts",
-        dest="max_attempts",
-        type=int,
-        default=None,
-        help="bounded retries for an ambiguous mutation (default: 3 attempts)",
-    )
+    _add_timeout_arguments(resume_parser, timeout_help=_MUTATION_TIMEOUT_HELP)
     stop_after_parser = sub.add_parser(
         "stop-after", help="close one instance's intake after N finalized attempts"
     )
@@ -979,20 +1258,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     stop_after_parser.add_argument("--json", dest="json", action="store_true")
     _add_docker_arguments(stop_after_parser)
-    stop_after_parser.add_argument(
-        "--timeout",
-        dest="timeout",
-        type=float,
-        default=None,
-        help="consumer timeout in seconds (default: §3.3 class default, 15 s for mutations)",
-    )
-    stop_after_parser.add_argument(
-        "--max-attempts",
-        dest="max_attempts",
-        type=int,
-        default=None,
-        help="bounded retries for an ambiguous mutation (default: 3 attempts)",
-    )
+    _add_timeout_arguments(stop_after_parser, timeout_help=_MUTATION_TIMEOUT_HELP)
     next_issue_parser = sub.add_parser(
         "next-issue", help="prioritize one issue number for the next claim"
     )
@@ -1010,20 +1276,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     next_issue_parser.add_argument("--json", dest="json", action="store_true")
     _add_docker_arguments(next_issue_parser)
-    next_issue_parser.add_argument(
-        "--timeout",
-        dest="timeout",
-        type=float,
-        default=None,
-        help="consumer timeout in seconds (default: §3.3 class default, 15 s for mutations)",
-    )
-    next_issue_parser.add_argument(
-        "--max-attempts",
-        dest="max_attempts",
-        type=int,
-        default=None,
-        help="bounded retries for an ambiguous mutation (default: 3 attempts)",
-    )
+    _add_timeout_arguments(next_issue_parser, timeout_help=_MUTATION_TIMEOUT_HELP)
     handoff_parser = sub.add_parser(
         "handoff", help="complete an Operator Handoff of the active attempt"
     )
@@ -1040,20 +1293,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     handoff_parser.add_argument("--json", dest="json", action="store_true")
     _add_docker_arguments(handoff_parser)
-    handoff_parser.add_argument(
-        "--timeout",
-        dest="timeout",
-        type=float,
-        default=None,
-        help="consumer timeout in seconds (default: §3.3 class default, 15 s for mutations)",
-    )
-    handoff_parser.add_argument(
-        "--max-attempts",
-        dest="max_attempts",
-        type=int,
-        default=None,
-        help="bounded retries for an ambiguous mutation (default: 3 attempts)",
-    )
+    _add_timeout_arguments(handoff_parser, timeout_help=_MUTATION_TIMEOUT_HELP)
     retry_parser = sub.add_parser(
         "recovery-retry", help="retry safe finalization from retained evidence"
     )
@@ -1071,20 +1311,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     retry_parser.add_argument("--json", dest="json", action="store_true")
     _add_docker_arguments(retry_parser)
-    retry_parser.add_argument(
-        "--timeout",
-        dest="timeout",
-        type=float,
-        default=None,
-        help="consumer timeout in seconds (default: §3.3 class default, 15 s for mutations)",
-    )
-    retry_parser.add_argument(
-        "--max-attempts",
-        dest="max_attempts",
-        type=int,
-        default=None,
-        help="bounded retries for an ambiguous mutation (default: 3 attempts)",
-    )
+    _add_timeout_arguments(retry_parser, timeout_help=_MUTATION_TIMEOUT_HELP)
     release_parser = sub.add_parser(
         "recovery-release", help="record where work was secured, release the issue, finalize"
     )
@@ -1107,20 +1334,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     release_parser.add_argument("--json", dest="json", action="store_true")
     _add_docker_arguments(release_parser)
-    release_parser.add_argument(
-        "--timeout",
-        dest="timeout",
-        type=float,
-        default=None,
-        help="consumer timeout in seconds (default: §3.3 class default, 15 s for mutations)",
-    )
-    release_parser.add_argument(
-        "--max-attempts",
-        dest="max_attempts",
-        type=int,
-        default=None,
-        help="bounded retries for an ambiguous mutation (default: 3 attempts)",
-    )
+    _add_timeout_arguments(release_parser, timeout_help=_MUTATION_TIMEOUT_HELP)
     reset_parser = sub.add_parser(
         "errors-reset", help="reset the durable infrastructure-error guard"
     )
@@ -1137,20 +1351,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     reset_parser.add_argument("--json", dest="json", action="store_true")
     _add_docker_arguments(reset_parser)
-    reset_parser.add_argument(
-        "--timeout",
-        dest="timeout",
-        type=float,
-        default=None,
-        help="consumer timeout in seconds (default: §3.3 class default, 15 s for mutations)",
-    )
-    reset_parser.add_argument(
-        "--max-attempts",
-        dest="max_attempts",
-        type=int,
-        default=None,
-        help="bounded retries for an ambiguous mutation (default: 3 attempts)",
-    )
+    _add_timeout_arguments(reset_parser, timeout_help=_MUTATION_TIMEOUT_HELP)
     command_parser = sub.add_parser(
         "command", help="read one committed Operator Command by request ID"
     )
@@ -1158,6 +1359,7 @@ def _build_parser() -> argparse.ArgumentParser:
     command_parser.add_argument("request_id", help="durable request ID of the command")
     command_parser.add_argument("--json", dest="json", action="store_true")
     _add_docker_arguments(command_parser)
+    _add_timeout_arguments(command_parser, timeout_help=_READ_TIMEOUT_HELP)
     attempts_parser = sub.add_parser(
         "attempts", help="browse Attempt Archives (list, show, export)"
     )
@@ -1171,11 +1373,13 @@ def _build_parser() -> argparse.ArgumentParser:
         list_parser.add_argument("--before", dest="before", default=None)
         list_parser.add_argument("--json", dest="json", action="store_true")
         _add_docker_arguments(list_parser)
+        _add_timeout_arguments(list_parser, timeout_help=_ATTEMPTS_READ_TIMEOUT_HELP)
     show_parser = attempts_sub.add_parser("show", help="show one Attempt Archive")
     show_parser.add_argument("instance", help="instance name from the discovery labels")
     show_parser.add_argument("attempt_id", help="attempt ID of the archive")
     show_parser.add_argument("--json", dest="json", action="store_true")
     _add_docker_arguments(show_parser)
+    _add_timeout_arguments(show_parser, timeout_help=_ATTEMPTS_READ_TIMEOUT_HELP)
     export_parser = attempts_sub.add_parser(
         "export", help="stream one Attempt Archive as a tar (spec section 11.3)"
     )
@@ -1194,15 +1398,43 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="write the tar to FILE instead of stdout",
     )
-    export_parser.add_argument(
-        "--timeout",
-        dest="timeout",
-        type=float,
-        default=None,
-        help="progress timeout in seconds without bytes (default: 30 s)",
-    )
     _add_docker_arguments(export_parser)
+    _add_timeout_arguments(export_parser, timeout_help=_EXPORT_TIMEOUT_HELP)
     return parser
+
+
+_MUTATION_OPERATIONS = frozenset(
+    {
+        "stop",
+        "resume",
+        "stop-after",
+        "next-issue",
+        "handoff",
+        "recovery-retry",
+        "recovery-release",
+        "errors-reset",
+    }
+)
+
+
+def _flag_timeout(args: argparse.Namespace) -> float | None:
+    """Read the ``--timeout`` flag, or ``None`` when absent or not a number."""
+    raw_timeout = getattr(args, "timeout", None)
+    if isinstance(raw_timeout, bool):
+        return None
+    if isinstance(raw_timeout, (int, float)):
+        return float(raw_timeout)
+    return None
+
+
+def _flag_max_attempts(args: argparse.Namespace) -> int | None:
+    """Read the ``--max-attempts`` flag, or ``None`` when absent."""
+    raw_attempts = getattr(args, "max_attempts", None)
+    if isinstance(raw_attempts, bool):
+        return None
+    if isinstance(raw_attempts, int):
+        return raw_attempts
+    return None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1212,15 +1444,36 @@ def main(argv: Sequence[str] | None = None) -> int:
     use_json = bool(args.global_json or getattr(args, "json", False))
     docker = client.docker_bin(args.global_docker or getattr(args, "docker", None))
     context = client.docker_context(args.global_context or getattr(args, "context", None))
+    try:
+        timeout_override = _resolve_timeout(
+            _flag_timeout(args), mutation=args.operation in _MUTATION_OPERATIONS
+        )
+        max_attempts = _resolve_max_attempts(_flag_max_attempts(args))
+    except client.ClientError as exc:
+        return _print_client_error(exc, use_json)
     if args.operation == "ls":
-        return _run_ls(docker, use_json, context)
+        return _run_ls(
+            docker, use_json, context, timeout_override=timeout_override, max_attempts=max_attempts
+        )
     if args.operation == "identity":
-        return _run_identity(docker, str(args.instance), use_json, context)
+        return _run_identity(
+            docker,
+            str(args.instance),
+            use_json,
+            context,
+            timeout_override=timeout_override,
+            max_attempts=max_attempts,
+        )
     if args.operation == "status":
-        return _run_status(docker, str(args.instance), use_json, context)
+        return _run_status(
+            docker,
+            str(args.instance),
+            use_json,
+            context,
+            timeout_override=timeout_override,
+            max_attempts=max_attempts,
+        )
     if args.operation in ("stop", "resume"):
-        timeout = getattr(args, "timeout", None)
-        max_attempts = getattr(args, "max_attempts", None)
         return _run_mutation(
             docker,
             str(args.instance),
@@ -1228,13 +1481,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             str(args.expect_repo),
             args.request_id if isinstance(args.request_id, str) else None,
             use_json,
-            timeout=float(timeout) if isinstance(timeout, (int, float)) else None,
-            max_attempts=int(max_attempts) if isinstance(max_attempts, int) else None,
+            timeout_override=timeout_override,
+            max_attempts=max_attempts,
             context=context,
         )
     if args.operation == "stop-after":
-        timeout = getattr(args, "timeout", None)
-        max_attempts = getattr(args, "max_attempts", None)
         return _run_mutation(
             docker,
             str(args.instance),
@@ -1242,15 +1493,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             str(args.expect_repo),
             args.request_id if isinstance(args.request_id, str) else None,
             use_json,
-            timeout=float(timeout) if isinstance(timeout, (int, float)) else None,
-            max_attempts=int(max_attempts) if isinstance(max_attempts, int) else None,
+            timeout_override=timeout_override,
+            max_attempts=max_attempts,
             capability="stop-after",
             argv_prefix=["stop", "--after", str(args.after)],
             context=context,
         )
     if args.operation == "next-issue":
-        timeout = getattr(args, "timeout", None)
-        max_attempts = getattr(args, "max_attempts", None)
         return _run_mutation(
             docker,
             str(args.instance),
@@ -1258,15 +1507,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             str(args.expect_repo),
             args.request_id if isinstance(args.request_id, str) else None,
             use_json,
-            timeout=float(timeout) if isinstance(timeout, (int, float)) else None,
-            max_attempts=int(max_attempts) if isinstance(max_attempts, int) else None,
+            timeout_override=timeout_override,
+            max_attempts=max_attempts,
             capability="next-issue",
             argv_prefix=["next", "issue", str(args.issue)],
             context=context,
         )
     if args.operation == "handoff":
-        timeout = getattr(args, "timeout", None)
-        max_attempts = getattr(args, "max_attempts", None)
         return _run_mutation(
             docker,
             str(args.instance),
@@ -1274,15 +1521,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             str(args.expect_repo),
             args.request_id if isinstance(args.request_id, str) else None,
             use_json,
-            timeout=float(timeout) if isinstance(timeout, (int, float)) else None,
-            max_attempts=int(max_attempts) if isinstance(max_attempts, int) else None,
+            timeout_override=timeout_override,
+            max_attempts=max_attempts,
             capability="operator-handoff",
             argv_prefix=["handoff", "now"],
             context=context,
         )
     if args.operation == "recovery-retry":
-        timeout = getattr(args, "timeout", None)
-        max_attempts = getattr(args, "max_attempts", None)
         return _run_mutation(
             docker,
             str(args.instance),
@@ -1290,15 +1535,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             str(args.expect_repo),
             args.request_id if isinstance(args.request_id, str) else None,
             use_json,
-            timeout=float(timeout) if isinstance(timeout, (int, float)) else None,
-            max_attempts=int(max_attempts) if isinstance(max_attempts, int) else None,
+            timeout_override=timeout_override,
+            max_attempts=max_attempts,
             capability="recovery-retry",
             argv_prefix=["recovery", "retry", str(args.attempt_id)],
             context=context,
         )
     if args.operation == "recovery-release":
-        timeout = getattr(args, "timeout", None)
-        max_attempts = getattr(args, "max_attempts", None)
         return _run_mutation(
             docker,
             str(args.instance),
@@ -1306,8 +1549,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             str(args.expect_repo),
             args.request_id if isinstance(args.request_id, str) else None,
             use_json,
-            timeout=float(timeout) if isinstance(timeout, (int, float)) else None,
-            max_attempts=int(max_attempts) if isinstance(max_attempts, int) else None,
+            timeout_override=timeout_override,
+            max_attempts=max_attempts,
             capability="recovery-release",
             argv_prefix=[
                 "recovery",
@@ -1319,8 +1562,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             context=context,
         )
     if args.operation == "errors-reset":
-        timeout = getattr(args, "timeout", None)
-        max_attempts = getattr(args, "max_attempts", None)
         return _run_mutation(
             docker,
             str(args.instance),
@@ -1328,37 +1569,59 @@ def main(argv: Sequence[str] | None = None) -> int:
             str(args.expect_repo),
             args.request_id if isinstance(args.request_id, str) else None,
             use_json,
-            timeout=float(timeout) if isinstance(timeout, (int, float)) else None,
-            max_attempts=int(max_attempts) if isinstance(max_attempts, int) else None,
+            timeout_override=timeout_override,
+            max_attempts=max_attempts,
             capability="errors-reset",
             argv_prefix=["errors", "reset"],
             context=context,
         )
     if args.operation == "command":
-        return _run_command(docker, str(args.instance), str(args.request_id), use_json, context)
+        return _run_command(
+            docker,
+            str(args.instance),
+            str(args.request_id),
+            use_json,
+            context,
+            timeout_override=timeout_override,
+            max_attempts=max_attempts,
+        )
     if args.operation == "attempts":
         attempts_op = str(getattr(args, "attempts_operation", ""))
         if attempts_op in ("ls", "list"):
             limit = args.limit if isinstance(getattr(args, "limit", None), str) else None
             before = args.before if isinstance(getattr(args, "before", None), str) else None
-            return _run_attempts_list(docker, str(args.instance), use_json, limit, before, context)
+            return _run_attempts_list(
+                docker,
+                str(args.instance),
+                use_json,
+                limit,
+                before,
+                context,
+                timeout_override=timeout_override,
+                max_attempts=max_attempts,
+            )
         if attempts_op == "show":
             return _run_attempts_show(
-                docker, str(args.instance), str(args.attempt_id), use_json, context
+                docker,
+                str(args.instance),
+                str(args.attempt_id),
+                use_json,
+                context,
+                timeout_override=timeout_override,
+                max_attempts=max_attempts,
             )
         if attempts_op == "export":
             paths = list(getattr(args, "paths", []) or [])
             output = getattr(args, "output", None)
-            raw_timeout = getattr(args, "timeout", None)
-            timeout = float(raw_timeout) if isinstance(raw_timeout, (int, float)) else None
             return _run_attempts_export(
                 docker,
                 str(args.instance),
                 str(args.attempt_id),
                 paths,
                 str(output) if isinstance(output, str) else None,
-                timeout,
-                context,
+                timeout_override=timeout_override,
+                max_attempts=max_attempts,
+                context=context,
             )
     doc = client.ClientError("client.usage", f"unknown operation {args.operation!r}").document()
     sys.stdout.write(json.dumps(doc, sort_keys=True) + "\n")
