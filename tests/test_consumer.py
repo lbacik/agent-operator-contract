@@ -926,14 +926,17 @@ def test_mutation_delayed_past_timeout_retries_then_reports_request_id(
 ) -> None:
     """A reply slower than the timeout is ambiguous; exhaustion prints the ID.
 
-    The single staged reply sleeps past the timeout, so both attempts time
-    out with the same generated ID, and ``agentfleet`` exits 6 with the
+    The single staged reply sleeps well past the 1 s timeout, so both attempts
+    time out with the same generated ID, and ``agentfleet`` exits 6 with the
     request ID for a ``command`` follow-up instead of resubmitting. The retry
     count and the ID are asserted from ``agentfleet``'s own exhaustion
-    report, not from the fake's log: a fake killed before it records still
-    counts as a spent attempt. Whatever the fake did record must be the same
-    ``stop`` argv carrying the reported ID, so a resubmit with a new ID still
-    fails on a host fast enough to record.
+    report (``after 2 attempts``), not from the fake's log, and the recorded
+    calls are asserted as "at least one" rather than an exact count: a fake
+    killed before it records still counts as a spent attempt, so requiring
+    exactly two would reintroduce the startup race the 1 s timeout leaves
+    behind. Whatever the fake did record must be the same ``stop`` argv
+    carrying the reported ID, so a resubmit with a new ID still fails on a
+    host fast enough to record.
     """
     placeholder = "req-PLACEHOLDER0002"
     slow = _stop_fixture(placeholder)
@@ -964,12 +967,17 @@ def test_mutation_delayed_past_timeout_retries_then_reports_request_id(
     assert reported in stderr
     doc = json.loads(stdout.splitlines()[0])
     assert doc["error"]["details"] == {"request_id": reported, "attempts": 2}
+    combined = stdout + stderr
     exec_argvs = _exec_argvs(_recorded(consumer_env))
     stops = [argv for argv in exec_argvs if argv[2:3] == ["stop"]]
+    assert stops, "the fake must record at least one stop exec before the kill"
     assert len(stops) <= 2
     assert all(argv == stops[0] for argv in stops)
-    for argv in stops:
-        assert argv[argv.index("--request-id") + 1] == reported
+    generated = stops[0][stops[0].index("--request-id") + 1]
+    assert generated == reported
+    assert generated != placeholder
+    assert re.search(documents.REQUEST_ID_PATTERN, generated) is not None
+    assert generated in combined
 
 
 def test_mutation_internal_not_stored_is_not_retried(
@@ -1497,14 +1505,17 @@ def test_attempts_export_stalled_stream_trips_the_progress_timeout(
 ) -> None:
     """A stalled export is retried as a Transport Failure within the budget.
 
-    The staged tar never streams a byte before the progress timeout, so
+    The staged tar never streams a byte before the 1 s progress timeout, so
     every attempt stalls: ``agentfleet`` refetches up to the default 3
     attempts, writes one retry line per retry to stderr, and exits 6 with the
     unchanged ``client.exec_failed`` envelope. The attempt count is asserted
-    from the consumer's own stderr, not from the fake's log: a fake killed
-    before it records still counts as a spent attempt. Whatever the fake did
-    record must be the expected export argv, so a stray or repeated-beyond-
-    budget invocation still fails on a host fast enough to record.
+    from the consumer's own stderr ``retrying`` lines, not from the fake's
+    log, and the recorded calls are asserted as "at least one" with the exact
+    expected argv: a fake killed before it records still counts as a spent
+    attempt, so requiring exactly three would reintroduce the startup race
+    the 1 s timeout leaves behind. Whatever the fake did record must be the
+    expected export argv, so a stray or repeated-beyond-budget invocation
+    still fails on a host fast enough to record.
     """
     tar_bytes = _export_tar_bytes("#43/1", {"events.jsonl": b"", "transcript.jsonl": b"seed\n"})
     fixture = _export_fixture("#43/1", tar_bytes)
@@ -1523,9 +1534,11 @@ def test_attempts_export_stalled_stream_trips_the_progress_timeout(
     assert "retrying (2/3)" in stderr
     assert "retrying (3/3)" in stderr
     exec_argvs = _exec_argvs(_recorded(consumer_env))
+    expected = ["--contract", "1", "attempts", "export", "#43/1"]
     exports = [argv for argv in exec_argvs if argv[2:4] == ["attempts", "export"]]
+    assert exports, "the fake must record at least one export exec before the kill"
     assert len(exports) <= 3
-    assert all(argv == ["--contract", "1", "attempts", "export", "#43/1"] for argv in exports)
+    assert all(argv == expected for argv in exports)
 
 
 def test_attempts_export_unknown_id_relays_not_found(
