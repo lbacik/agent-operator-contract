@@ -84,3 +84,9 @@ cat /tmp/fake-docker.log  # one {"argv": [...]} line per docker invocation
 
 Point `AGENTFLEET_DOCKER` at the fake (or put its directory on `PATH` as
 `docker`); `--docker` on the `agentfleet` command line overrides both.
+
+The fake accepts a leading global `--context <name>` before the subcommand
+(the form `agentfleet --context <name>` produces) and records it in the log,
+so tests can assert every invocation targeted the chosen daemon:
+`{"argv": ["--context", "remote", "ps", ...]}`. `$AGENTFLEET_CONTEXT` is the
+env-var default; the flag wins.

@@ -36,7 +36,7 @@ Schemas, fixtures and the error table ship as package data, so everything below 
 ## Use the library
 
 - `agent_operator_contract.shared`: the producer side. `parse_argv` parses `agentctl` argv in the §4.1 check order `render_success` returns the success envelope as one line of JSON, and `render_error` returns the error envelope together with its §4 exit code.
-- `agent_operator_contract.client`: the consumer side over the `docker` CLI. `discover` lists the Fleet from labels, `resolve` addresses one instance, `invoke` / `invoke_offline` run one operation (§3), `interpret` classifies the reply on `error.code`, `invoke_mutation_with_retry` retries ambiguous mutations with the same request ID.
+- `agent_operator_contract.client`: the consumer side over the `docker` CLI. `discover` lists the Fleet from labels, `resolve` addresses one instance, `invoke` / `invoke_offline` run one operation (§3), `interpret` classifies the reply on `error.code`, `invoke_mutation_with_retry` retries ambiguous mutations with the same request ID. Every entry point that runs Docker takes an optional keyword-only `context` (resolved with `docker_context()`: flag, then `$AGENTFLEET_CONTEXT`, then unset); when set, the invocation becomes `[docker, "--context", <name>, *args]`.
 - `agent_operator_contract.status`: typed Status Snapshot parsing, strict or lenient (unknown enum values become "unknown").
 - `agent_operator_contract.documents`: stdlib validators that agree with the JSON Schemas, `load_schema`, and the fixture loaders.
 
@@ -44,7 +44,8 @@ Schemas, fixtures and the error table ship as package data, so everything below 
 from agent_operator_contract import client, status
 
 docker = client.docker_bin()
-instance = client.resolve(client.discover(docker), "web-1")
+context = client.docker_context()
+instance = client.resolve(client.discover(docker, context=context), "web-1")
 envelope = client.interpret(client.invoke(docker, instance, ["status"]))
 if envelope["ok"] is True:
     snapshot = status.parse_status_lenient(envelope["result"])
@@ -63,6 +64,21 @@ agentfleet --version
 agentfleet ls
 agentfleet status web-1
 ```
+
+`agentfleet` accepts `--docker` (the executable) and `--context <name>` (the
+Docker daemon to query) both globally and on every subcommand, next to each
+other in `--help`:
+
+```text
+agentfleet --context remote ls
+agentfleet status web-1 --context remote
+```
+
+Precedence for both is flag, then environment (`$AGENTFLEET_DOCKER` /
+`$AGENTFLEET_CONTEXT`), then the default (`docker` / unset, letting the Docker
+CLI decide). When a context is set, every Docker invocation of the run targets
+it (`ps`/`inspect` discovery, `exec`, and Offline Read `run`); without one the
+invocations are unchanged.
 
 ## Run the suites in CI
 

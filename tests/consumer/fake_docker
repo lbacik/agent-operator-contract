@@ -55,6 +55,10 @@ Supported commands: `ps` (one container ID per line), `inspect <id>...`
 --entrypoint /usr/local/bin/agentctl <image> --contract 1 --offline ...`
 (matched to its container by image; every mount must carry `readonly`).
 Anything else exits 125.
+
+A leading global `--context <name>` before the subcommand is accepted and
+ignored (the consumer selects the daemon this way): `[--context <name>]
+<command> ...`. The full argv, context included, is recorded in the log.
 """
 
 from __future__ import annotations
@@ -452,6 +456,11 @@ def _cmd_run(
 
 def main(argv: list[str]) -> int:
     _record(list(argv))
+    if argv[:1] == ["--context"]:
+        if len(argv) < 3:
+            sys.stderr.write("fake_docker: --context expects <name> <command> ...\n")
+            return 125
+        argv = argv[2:]
     if not argv:
         sys.stderr.write("fake_docker: no docker subcommand\n")
         return 125

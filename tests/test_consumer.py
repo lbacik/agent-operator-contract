@@ -1757,6 +1757,212 @@ def test_new_operations_without_expect_repo_are_usage_and_send_nothing(
     assert not any(entry["argv"][0] == "exec" for entry in recorded)
 
 
+def _context_env(
+    consumer_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, value: str
+) -> dict[str, str]:
+    """The consumer env with ``AGENTFLEET_CONTEXT`` set for the subprocess."""
+    env = dict(consumer_env["env"])
+    env["AGENTFLEET_CONTEXT"] = value
+    monkeypatch.setenv("AGENTFLEET_CONTEXT", value)
+    return env
+
+
+def _assert_all_prefixed(recorded: list[dict[str, Any]], name: str) -> None:
+    """Every recorded docker invocation targets the ``--context <name>`` daemon."""
+    assert recorded, "fake must record docker invocations"
+    for entry in recorded:
+        assert entry["argv"][:2] == ["--context", name], entry["argv"]
+
+
+def test_context_global_flag_prefixes_discovery(
+    consumer_env: dict[str, Any],
+) -> None:
+    env: dict[str, str] = consumer_env["env"]
+    completed = _run_agentfleet(["--context", "remote", "ls"], env)
+
+    assert completed.returncode == 0
+    recorded = _recorded(consumer_env)
+    _assert_all_prefixed(recorded, "remote")
+    assert [entry["argv"][2] for entry in recorded] == ["ps", "inspect"]
+
+
+def test_context_subcommand_flag_prefixes_discovery(
+    consumer_env: dict[str, Any],
+) -> None:
+    env: dict[str, str] = consumer_env["env"]
+    completed = _run_agentfleet(["ls", "--context", "remote"], env)
+
+    assert completed.returncode == 0
+    recorded = _recorded(consumer_env)
+    _assert_all_prefixed(recorded, "remote")
+    assert [entry["argv"][2] for entry in recorded] == ["ps", "inspect"]
+
+
+def test_context_env_var_prefixes_discovery(
+    consumer_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = _context_env(consumer_env, monkeypatch, "remote")
+    completed = _run_agentfleet(["ls"], env)
+
+    assert completed.returncode == 0
+    _assert_all_prefixed(_recorded(consumer_env), "remote")
+
+
+def test_context_flag_wins_over_env_var(
+    consumer_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = _context_env(consumer_env, monkeypatch, "env-ctx")
+    completed = _run_agentfleet(["--context", "flag-ctx", "ls"], env)
+
+    assert completed.returncode == 0
+    _assert_all_prefixed(_recorded(consumer_env), "flag-ctx")
+
+
+def test_context_subcommand_flag_wins_over_env_var(
+    consumer_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = _context_env(consumer_env, monkeypatch, "env-ctx")
+    completed = _run_agentfleet(["ls", "--context", "flag-ctx"], env)
+
+    assert completed.returncode == 0
+    _assert_all_prefixed(_recorded(consumer_env), "flag-ctx")
+
+
+def test_context_empty_env_counts_as_unset(
+    consumer_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = _context_env(consumer_env, monkeypatch, "")
+    completed = _run_agentfleet(["ls"], env)
+
+    assert completed.returncode == 0
+    recorded = _recorded(consumer_env)
+    assert recorded, "fake must record docker invocations"
+    assert [entry["argv"][0] for entry in recorded] == ["ps", "inspect"]
+
+
+def test_context_live_exec_prefixed(
+    consumer_env: dict[str, Any],
+) -> None:
+    env: dict[str, str] = consumer_env["env"]
+    completed = _run_agentfleet(["--context", "remote", "identity", "web-1", "--json"], env)
+
+    assert completed.returncode == 0
+    recorded = _recorded(consumer_env)
+    _assert_all_prefixed(recorded, "remote")
+    execs = [entry for entry in recorded if entry["argv"][2] == "exec"]
+    assert len(execs) == 1
+
+
+def test_context_offline_read_prefixed_including_target_inspect(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = _status_env(consumer_env, tmp_path, monkeypatch, "offline-status-halted")
+    completed = _run_agentfleet(["status", "web-2", "--context", "remote", "--json"], env)
+
+    assert completed.returncode == 0
+    recorded = _recorded(consumer_env)
+    _assert_all_prefixed(recorded, "remote")
+    kinds = [entry["argv"][2] for entry in recorded]
+    assert kinds == ["ps", "inspect", "inspect", "run"]
+
+
+def test_context_streaming_live_export_prefixed(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tar_bytes = _export_tar_bytes("#43/1", {"events.jsonl": b"", "transcript.jsonl": b"seed\n"})
+    env = _export_env(
+        consumer_env, tmp_path, monkeypatch, {"export-ok": _export_fixture("#43/1", tar_bytes)}
+    )
+    completed = _run_agentfleet(
+        ["--context", "remote", "attempts", "export", "web-1", "#43/1"], env
+    )
+
+    assert completed.returncode == 0
+    assert completed.stdout == tar_bytes
+    recorded = _recorded(consumer_env)
+    _assert_all_prefixed(recorded, "remote")
+    assert any(entry["argv"][2] == "exec" for entry in recorded)
+
+
+def test_context_streaming_offline_export_prefixed(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tar_bytes = _export_tar_bytes("#43/1", {"events.jsonl": b"", "transcript.jsonl": b"seed\n"})
+    offline_fixture = _export_fixture("#43/1", tar_bytes)
+    offline_fixture["argv"] = ["--contract", "1", "--offline", *offline_fixture["argv"][2:]]
+    env = _export_env(consumer_env, tmp_path, monkeypatch, {"export-ok": offline_fixture})
+    completed = _run_agentfleet(
+        ["attempts", "export", "web-2", "#43/1", "--context", "remote"], env
+    )
+
+    assert completed.returncode == 0
+    assert completed.stdout == tar_bytes
+    recorded = _recorded(consumer_env)
+    _assert_all_prefixed(recorded, "remote")
+    assert any(entry["argv"][2] == "run" for entry in recorded)
+
+
+def test_docker_context_resolves_flag_then_env_then_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AGENTFLEET_CONTEXT", raising=False)
+
+    assert client.docker_context("flag") == "flag"
+    assert client.docker_context() is None
+
+    monkeypatch.setenv("AGENTFLEET_CONTEXT", "remote")
+    assert client.docker_context() == "remote"
+    assert client.docker_context("flag") == "flag"
+
+
+def test_docker_context_empty_counts_as_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENTFLEET_CONTEXT", "")
+
+    assert client.docker_context() is None
+    assert client.docker_context("") is None
+
+
+def test_client_context_prefixes_docker_argv(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    instance = client.Instance(
+        name="web-1",
+        container_id="a" * 64,
+        backend="coding-agent",
+        contract="1",
+        exec_user="agent",
+        state="running",
+    )
+
+    fleet = client.discover("docker", context="remote")
+    assert fleet.instances == ()
+    assert seen == [
+        [
+            "docker",
+            "--context",
+            "remote",
+            "ps",
+            "-a",
+            "--filter",
+            f"label={client.CONTRACT_LABEL}",
+            "--format",
+            "{{.ID}}",
+        ]
+    ]
+    seen.clear()
+    client.invoke("docker", instance, ["identity"], context="remote")
+    assert seen[0][1:3] == ["--context", "remote"]
+    assert seen[0][3] == "exec"
+    seen.clear()
+    client.invoke("docker", instance, ["identity"])
+    assert seen[0][:2] == ["docker", "exec"]
+
+
 def test_new_operation_fixture_classifications_cover_success_rejection_and_not_found() -> None:
     index = documents.load_fixture_index()["fixtures"]
     assert index["handoff-accepted"]["classification"] == "success"
