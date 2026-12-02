@@ -68,9 +68,13 @@ _Avoid_: metric, stat
 How a Figure was obtained: `measured`, `estimated`, `configured`, `assumed`, `unavailable` (the concept exists but the value is unknown) or `not_applicable` (the concept does not exist in this backend).
 _Avoid_: source, confidence
 
+**Token Bucket**:
+One of the four disjoint token counts of a `by_origin` Cell: `input_tokens` (input neither read from nor written to the prompt cache), `cache_read_tokens`, `cache_write_tokens` or `output_tokens`. Disjoint: they sum to the raw total.
+_Avoid_: bucket (unqualified)
+
 **Usage Origin**:
 The part of an Attempt's work that spent model tokens: `main` (the main conversation), `subagent` (Sub-agent conversations) or `handoff` (Context-Window Handoff turns). An open set: a consumer renders an origin it does not know as unknown. The `handoff` origin is the engine-internal Context-Window Handoff, never an Operator Handoff.
-_Avoid_: source, bucket (a bucket is input, cache read, cache write or output)
+_Avoid_: source, bucket (a bucket is a **Token Bucket**)
 
 **Sub-agent**:
 A model conversation an engine starts beside an Attempt's main conversation to do delegated work. Its spend counts under the `subagent` Usage Origin.
