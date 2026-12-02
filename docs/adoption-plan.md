@@ -69,7 +69,7 @@ Exit criteria: tag `v1.0.0`; the producer suite runs against a stub producer in 
     - a Workflow Configuration directory mount, the provider and GitHub credential wiring of the coding-agent deployment, and `restart: "no"`;
     - no external Project Profile: the profile stays repository-owned and read at the Base Revision;
     - validation runs coding-agent's own `config validate` and `startup-check`, not simple-coding-agent's profile loader.
-- Before a second instance for the same Target Repository, check the Fleet through `agentfleet identity`. Refuse unless the backend advertises `pool`.
+- Before a second instance for the same Target Repository, check the Fleet through `agentfleet identity`. That check is agent-forge's own policy (its ADR 0003 and ADR 0005), and `pool` in `identity.capabilities` is one of its inputs.
 - No Python package of its own.
 
 Exit criteria: both consumers pass the consumer suite; legacy instances are still managed as before.

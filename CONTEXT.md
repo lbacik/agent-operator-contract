@@ -9,11 +9,11 @@ One running or stopped engine container that carries the contract's discovery me
 _Avoid_: agent (ambiguous with the engine and the model), worker, container
 
 **Fleet**:
-The set of Managed Instances discoverable on one Docker host through the contract's discovery metadata, regardless of backend. A Fleet is not a pool: it implies no shared queue or claim coordination; each member is a single instance under the core contract.
+The set of Managed Instances discoverable on one Docker host through the contract's discovery metadata, regardless of backend. A Fleet implies no Claim coordination; its members may share a Target Repository, and whether they may is the deployment's decision.
 _Avoid_: pool
 
 **Pool**:
-Several Managed Instances that coordinate Claims on the same Target Repository. An optional Operator Capability, never implied by a Fleet.
+Several Managed Instances of one Backend that coordinate their Claims on the same Target Repository. A producer declares that it coordinates through the `pool` Operator Capability; a Fleet never implies one.
 _Avoid_: fleet, cluster
 
 **Backend**:

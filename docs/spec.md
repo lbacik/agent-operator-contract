@@ -1,6 +1,6 @@
 # Operator contract, major version 1
 
-**Status:** final for `v1.0.0`; clarified in `v1.0.2` and `v1.2.1`; minor version 1.1 in `v1.1.0` and 1.2 in `v1.2.0` (§5.2). The tag `v1.0.0` carries this text together with the JSON Schemas, fixtures, conformance suite, shared library and `agentfleet` (adoption step 1 in [the adoption plan](./adoption-plan.md)). From `v1.0.0` on, the [JSON Schemas](../src/agent_operator_contract/schemas/) are normative for document shape and this prose is normative for semantics; where they would disagree on shape, the schema wins and the disagreement is a defect to fix in a patch release.
+**Status:** final for `v1.0.0`; clarified in `v1.0.2`, `v1.2.1` and `v1.2.2`; minor version 1.1 in `v1.1.0` and 1.2 in `v1.2.0` (§5.2). The tag `v1.0.0` carries this text together with the JSON Schemas, fixtures, conformance suite, shared library and `agentfleet` (adoption step 1 in [the adoption plan](./adoption-plan.md)). From `v1.0.0` on, the [JSON Schemas](../src/agent_operator_contract/schemas/) are normative for document shape and this prose is normative for semantics; where they would disagree on shape, the schema wins and the disagreement is a defect to fix in a patch release.
 
 **Provenance.** Agreed with the owner in [What versioned operator contract and adoption plan should all four repositories implement?](https://github.com/lbacik/coding-agent/issues/192), building on [What common operator capabilities define an Agent Forge-compatible agent?](https://github.com/lbacik/coding-agent/issues/190#issuecomment-6680989084) (the capability surface) and [Where should the shared agent interface live, and what should it own?](https://github.com/lbacik/coding-agent/issues/191#issuecomment-6681592096) (the repository allocation). Source facts were read at simple-coding-agent `38aaee1`, coding-agent `9a13c34`, agent-forge `04d6eff` and agent-dashboard `b1e5ff4`.
 
@@ -153,7 +153,7 @@ The mandatory core is never listed; it is implied by the major. `identity.capabi
 | `recovery-retry` | `recovery retry <attempt>` | |
 | `recovery-release` | `recovery release <attempt> --saved-at <location>` | |
 | `errors-reset` | `errors reset` | |
-| `pool` | — (declaration only) | Same-repository Pool coordination. Without it, a deployment adapter MUST refuse a second instance for the same Target Repository on the host. |
+| `pool` | — (declaration only) | Declaration only. The producer coordinates its Claims with other Managed Instances of the same Backend on its Target Repository. |
 
 A consumer SHOULD hide or refuse an operation whose capability is not advertised, before submitting it. A producer MUST still answer `unsupported` (exit 3) if one arrives.
 
@@ -172,6 +172,8 @@ coding-agent's figure meanings move with its 1.1 producer, through its backend m
 **Provenance of 1.2.** Agreed with the owner in [Operator contract 1.2: link tool-call artifacts in the manifest](https://github.com/lbacik/agent-operator-contract/issues/47). Before 1.2 the contract named the `tool_call`, `tool_result` and `model_output` kinds but not how they relate, so a consumer could pair a call with its result only by reverse-engineering each backend's file names or event text, which §11.1 forbids. Every change adds an optional field: a 1.1 consumer ignores the new fields (§5) and reads a 1.2 producer unchanged, and a 1.2 consumer reads a 1.0 or 1.1 producer with the fields absent and shows its artifacts unpaired. Standardising the `transcript` record shape and new Contract Events for tool calls are out of scope: the manifest is the verified source, and a consumer merges it with `events.jsonl` by time.
 
 **Clarified in 1.2.1.** Agreed with the owner in [State the token-bucket relationship normatively](https://github.com/lbacik/agent-operator-contract/issues/50). Before 1.2.1 §7.2 never said whether `input_tokens` includes the cache buckets, and producers read the gap both ways: one backend reported cache-inclusive input while the contract's own 1.1 fixture used disjoint values, so consumers derived different cache-hit ratios from the same spend. The clarification states the disjoint reading normatively (§7.2), defines `budget.raw_tokens` as the four token buckets summed, and defines `cache_hit_rate` from the `main` cell (§9.2). It changes no shape and no minor: `identity.contract` stays `1.2`, and a producer whose provider input is cache-inclusive subtracts the cache buckets through its backend mapping (§16).
+
+**Corrected in 1.2.2.** Agreed with the owner in [Drop the deployment-adapter "refuse a second instance" rule from the `pool` capability](https://github.com/lbacik/agent-operator-contract/issues/53). Before 1.2.2 the `pool` row of §5.1 said that without `pool` "a deployment adapter MUST refuse a second instance for the same Target Repository on the host". The correction drops that deployment-adapter rule and defines what `pool` declares: the producer coordinates its Claims with other Managed Instances of the same Backend on its Target Repository. No producer or consumer obligation changes: `identity.contract` stays `1.2`, and the minor table above is unchanged. See [ADR 0007](./adr/0007-the-contract-does-not-limit-managed-instances-per-target-repository.md).
 
 ## 6. Operations
 
@@ -670,7 +672,8 @@ These notes record how each engine's native concepts map onto the contract. Each
 - Native outcomes: `complete`, `incomplete`, `infrastructure_error`, `no_changes`, `handoff`.
 - Sealing happens only after the whole finalization commit, including the `pull_request` backfill into `attempt.json`, not when `outcome` is first written.
 - Token budget is cache-inclusive: `enforced_tokens: "raw"`. Telemetry v1's `sdk_assumed` basis becomes `assumed`. Anthropic API usage is already disjoint, so no conversion is needed: its `input_tokens` excludes cache reads and writes as §7.2 requires.
-- Advertises `stop-after`, `next-issue`, `operator-handoff`, `recovery-retry`, `recovery-release`, `errors-reset` and, where configured, `pool`.
+- Advertises `stop-after`, `next-issue`, `operator-handoff`, `recovery-retry`, `recovery-release`, `errors-reset` and, where configured, `pool` (when a Worker id is set).
+- Its tracker-visible Claim is the assignee plus its `claimed-by:*` Claim marker.
 - Attempt Archive: the manifest kind follows the file name suffix: `<n>_tool_call.json` is `tool_call`, `<n>_tool_result.json` is `tool_result` and `<n>_model_response.txt` is `model_output` (read at `6d93e92`); one tool call can be archived as a single `<n>_tool_result.json`. Under 1.1 the only link from the timeline to these files is the text of a `native.tool_call` event, capped at 300 characters, which a consumer MAY ignore (§10). Its 1.2 producer fills `at`, `call_id`, `tool`, `origin` and `conversation` on these entries, including those of Sub-agent conversations, and archives a `tool_call` for every `tool_result` that carries a `call_id`, as the Sealed rule of §7.6 requires.
 - Without `--contract`, `agentctl` keeps the legacy grammar until adoption step 5.
 
@@ -696,5 +699,8 @@ These notes record how each engine's native concepts map onto the contract. Each
 - No coding-agent figure is `not_applicable`.
 - coding-agent reports `turns` from the release that closes lbacik/coding-agent#633; earlier releases report it as `not_applicable`.
 - Attempt Archive: under 1.1 it has no `tool_call`, `tool_result` or `model_output` artifacts; tool calls are inline in `transcript.jsonl`, whose record shape is backend-defined (read at `855dca3`). Its 1.2 producer archives each Tool Invocation from the transcript as a `tool_call` and a `tool_result` artifact with `at`, `call_id`, `tool`, `origin` and `conversation`, so a consumer needs no transcript parsing to show one call.
-- Advertises `stop-after` and `next-issue` only. `handoff now`, recovery commands, `errors reset` and `pool` answer `unsupported`.
+- Advertises `stop-after` and `next-issue` only. It does not advertise `pool`, although its Claim Comment, which keeps Claims exclusive across its Workers on one login, meets the §5.1 `pool` definition. `handoff now`, recovery commands and `errors reset` answer `unsupported`.
+- Its tracker-visible Claim is the assignee plus the Claim Comment.
 - There is no legacy grammar: without `--contract`, `agentctl` answers `usage`.
+
+Both Backends skip an issue that has any assignee, so Managed Instances of the two Backends can share a Target Repository with the tracker-visible Claim as their only coordination. On one shared GitHub login the assignee alone does not settle a race between them, because assigning the same login twice is idempotent. Choosing a safe pairing (separate logins or disjoint selection labels) is the operator's and the deployment's responsibility.
