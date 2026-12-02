@@ -44,6 +44,34 @@ FULL_CTX = producer_suite.SuiteContext(
     ],
 )
 
+TRANSPORT_SEAMS = ("_call_harness", "_docker_exec", "_popen_export", "_docker_run", "_popen_run")
+"""The suite functions that start a real subprocess (harness or docker)."""
+
+_REAL_POPEN_EXPORT = producer_suite._popen_export
+"""The unpatched export seam, for the one test that drives a real pipe on purpose."""
+
+
+def _refusing_seam(name: str) -> Any:
+    """Build a stand-in for seam ``name`` that fails the test when called."""
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"unit test reached the real producer_suite.{name}; fake it")
+
+    return refuse
+
+
+@pytest.fixture(autouse=True)
+def _no_real_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every unpatched transport seam fail the test on any host.
+
+    Without this guard a seam a fixture forgets to patch runs a real
+    ``docker`` or harness, and the test outcome depends on whether the host
+    has a Docker CLI. Fixtures and tests replace the seams they need.
+    """
+    for name in TRANSPORT_SEAMS:
+        monkeypatch.setattr(producer_suite, name, _refusing_seam(name))
+
+
 IDENTITY = {
     "backend": "stub",
     "agent_version": "0.0.0",
@@ -905,8 +933,22 @@ def fakes(monkeypatch: pytest.MonkeyPatch) -> _FakeProducer:
             return producer_suite.HarnessResult("ok", {"released": released}, "")
         return _fake_harness(cmd, verb, params, timeout)
 
+    def run_offline(
+        ctx: producer_suite.SuiteContext,
+        agentctl_argv: list[str],
+        timeout: float | None = None,
+    ) -> producer_suite.DockerResult:
+        return producer.handle_offline(agentctl_argv)
+
+    def popen_offline(
+        ctx: producer_suite.SuiteContext, agentctl_argv: list[str]
+    ) -> _FakeExportProc:
+        return _serve_export_offline(producer, agentctl_argv)
+
     monkeypatch.setattr(producer_suite, "_docker_exec", producer.handle)
     monkeypatch.setattr(producer_suite, "_call_harness", harness)
+    monkeypatch.setattr(producer_suite, "_docker_run", run_offline)
+    monkeypatch.setattr(producer_suite, "_popen_run", popen_offline)
     return producer
 
 
@@ -1811,7 +1853,10 @@ def test_budget_export_is_not_run_without_harness_support(
     assert outcome.status == "not_run"
 
 
-def test_first_byte_read_loses_nothing_from_a_real_export_pipe(tmp_path: Path) -> None:
+def test_first_byte_read_loses_nothing_from_a_real_export_pipe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(producer_suite, "_popen_export", _REAL_POPEN_EXPORT)
     payload = bytes(range(256)) * 512
     fake_docker = tmp_path / "docker"
     fake_docker.write_text(
@@ -2070,12 +2115,12 @@ def _serve_export_offline(producer: _FakeProducer, argv: list[str]) -> _FakeExpo
 
 
 def _support_offline(monkeypatch: pytest.MonkeyPatch, producer: _FakeProducer) -> None:
-    """Harness plus ``docker run`` fakes for the two offline scenarios.
+    """Harness fakes for the two offline scenarios.
 
     The claims lifecycle comes from ``_support_claims``; stopping interrupts
-    the active Attempt, restart needs startup then recovery releases,
-    ``hold-lock`` really holds the fake engine lock, and Offline Reads
-    dispatch to the fake without touching a volume.
+    the active Attempt, restart needs startup then recovery releases, and
+    ``hold-lock`` really holds the fake engine lock. Offline Reads already
+    dispatch to the fake through the ``fakes`` fixture's ``docker run`` fakes.
     """
     _support_claims(monkeypatch, producer)
     inner = producer_suite._call_harness
@@ -2098,21 +2143,6 @@ def _support_offline(monkeypatch: pytest.MonkeyPatch, producer: _FakeProducer) -
         return result
 
     monkeypatch.setattr(producer_suite, "_call_harness", harness)
-
-    def fake_run(
-        ctx: producer_suite.SuiteContext,
-        agentctl_argv: list[str],
-        timeout: float | None = None,
-    ) -> producer_suite.DockerResult:
-        return producer.handle_offline(agentctl_argv)
-
-    def fake_popen_run(
-        ctx: producer_suite.SuiteContext, agentctl_argv: list[str]
-    ) -> _FakeExportProc:
-        return _serve_export_offline(producer, agentctl_argv)
-
-    monkeypatch.setattr(producer_suite, "_docker_run", fake_run)
-    monkeypatch.setattr(producer_suite, "_popen_run", fake_popen_run)
 
 
 def test_offline_reads_passes_with_a_stopped_container(
