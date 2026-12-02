@@ -34,6 +34,7 @@ def _idle_snapshot() -> dict[str, Any]:
         "status-idle",
         "status-active",
         "status-active-1-1",
+        "status-active-1-2-token-buckets",
         "status-draining",
         "status-paused",
         "status-simple-coding-agent",
@@ -55,6 +56,7 @@ def test_strict_parses_every_positive_snapshot(name: str) -> None:
         "status-idle",
         "status-active",
         "status-active-1-1",
+        "status-active-1-2-token-buckets",
         "status-draining",
         "status-paused",
         "status-simple-coding-agent",
@@ -183,6 +185,49 @@ def test_parses_spend_per_usage_origin(strict: bool) -> None:
     assert figures["context_threshold"].value == 140000
     assert figures["subagents_running"].unit == "count"
     assert figures["subagents_ended"].value == 3
+
+
+def test_disjoint_token_buckets_sum_to_raw_tokens() -> None:
+    """The §7.2 disjoint-bucket clarification, checked arithmetically.
+
+    Every origin's four token buckets are known, each bucket summed over
+    origins is the Attempt's total of that bucket, ``raw_tokens`` is the
+    four totals summed, a cache read exceeds its cell's ``input_tokens``,
+    and ``cache_hit_rate`` matches the ``main`` cell (§9.2).
+    """
+    parsed = status.parse_status_strict(_snapshot("status-active-1-2-token-buckets"))
+
+    assert parsed.current_attempt is not None
+    assert parsed.current_attempt.budget.by_origin is not None
+    assert set(parsed.current_attempt.budget.by_origin) == {"main", "subagent", "handoff"}
+
+    snapshot = _snapshot("status-active-1-2-token-buckets")
+    budget = snapshot["current_attempt"]["budget"]
+    by_origin = budget["by_origin"]
+    buckets = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
+    for cell in by_origin.values():
+        for bucket in buckets:
+            assert cell[bucket]["value"] is not None
+    totals = {
+        bucket: sum(cell[bucket]["value"] for cell in by_origin.values()) for bucket in buckets
+    }
+    assert budget["raw_tokens"]["value"] == sum(totals.values())
+    assert budget["effective_tokens"]["value"] == sum(
+        cell["effective_tokens"]["value"] for cell in by_origin.values()
+    )
+    assert any(
+        cell["cache_read_tokens"]["value"] > cell["input_tokens"]["value"]
+        for cell in by_origin.values()
+    )
+
+    main = by_origin["main"]
+    whole_input = (
+        main["input_tokens"]["value"]
+        + main["cache_read_tokens"]["value"]
+        + main["cache_write_tokens"]["value"]
+    )
+    hit_rate = snapshot["current_attempt"]["figures"]["cache_hit_rate"]["value"]
+    assert hit_rate == pytest.approx(main["cache_read_tokens"]["value"] / whole_input, abs=5e-5)
 
 
 @pytest.mark.parametrize("strict", [True, False])
