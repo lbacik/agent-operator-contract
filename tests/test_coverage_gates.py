@@ -85,7 +85,7 @@ def _spec_instance_states() -> set[str]:
 
 def test_spec_tables_are_read() -> None:
     """Guard the parsers: an empty spec list would let a gate pass vacuously."""
-    assert len(_spec_error_codes()) == 10
+    assert len(_spec_error_codes()) == 11
     assert "stopped" in _spec_instance_states()
     assert len(_spec_instance_states()) == 7
 

@@ -1,0 +1,11 @@
+{
+  "argv": [
+    "--contract",
+    "1",
+    "queue",
+    "list"
+  ],
+  "exit_code": 3,
+  "stdout": "{\"contract\":\"1.3\",\"error\":{\"code\":\"unsupported\",\"details\":{\"capability\":\"queue\"},\"message\":\"this instance does not advertise queue\",\"retryable\":false},\"ok\":false}\n",
+  "stderr": ""
+}

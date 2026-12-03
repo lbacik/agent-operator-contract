@@ -1,0 +1,12 @@
+{
+  "argv": [
+    "--contract",
+    "1",
+    "--offline",
+    "queue",
+    "list"
+  ],
+  "exit_code": 3,
+  "stdout": "{\"contract\":\"1.3\",\"error\":{\"code\":\"unsupported\",\"details\":{\"mode\":\"offline\"},\"message\":\"operation 'queue-list' is not available offline\",\"retryable\":false},\"ok\":false}\n",
+  "stderr": ""
+}

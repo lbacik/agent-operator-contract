@@ -41,6 +41,8 @@ INSTANCE_NAME_VALIDATOR = Draft202012Validator(INSTANCE_NAME_SCHEMA)
 HARNESS_REQUEST_VALIDATOR = Draft202012Validator(HARNESS_REQUEST_SCHEMA)
 HARNESS_REPLY_VALIDATOR = Draft202012Validator(HARNESS_REPLY_SCHEMA)
 
+QUEUE_LIST_VALIDATOR = Draft202012Validator(documents.load_schema("queue-list"))
+
 FIXTURE_NAMES = documents.fixture_names()
 NEGATIVE_NAMES = documents.negative_names()
 HARNESS_NAMES = documents.harness_example_names()
@@ -95,6 +97,8 @@ def _negative_schema(name: str) -> Draft202012Validator:
         return Draft202012Validator(documents.load_schema("contract-event"))
     if name.startswith("command-"):
         return Draft202012Validator(documents.load_schema("command"))
+    if name.startswith("queue-list-"):
+        return QUEUE_LIST_VALIDATOR
     raise AssertionError(f"negative example without a schema: {name}")
 
 
@@ -131,6 +135,8 @@ def _negative_library_errors(name: str, doc: Any) -> list[str]:
         return documents.validate_contract_event(doc)
     if name.startswith("command-"):
         return documents.validate_command_result(doc)
+    if name.startswith("queue-list-"):
+        return documents.validate_queue_list(doc)
     raise AssertionError(f"negative example without a schema: {name}")
 
 
@@ -201,7 +207,7 @@ def test_identity_in_stdout_validates_against_identity_schema(name: str) -> None
 @pytest.mark.parametrize("name", NEGATIVE_NAMES)
 def test_negative_example_rejected_by_schema(name: str) -> None:
     if name in documents.LIBRARY_ONLY_NEGATIVES:
-        pytest.skip("breaks a rule across manifest entries, which JSON Schema cannot express")
+        pytest.skip("breaks a rule across entries or fields, which JSON Schema cannot express")
     doc = documents.load_negative(name)
 
     assert not _negative_schema(name).is_valid(doc), name
@@ -255,7 +261,7 @@ def test_envelope_schema_matches_generated_output() -> None:
 @pytest.mark.parametrize("name", NEGATIVE_NAMES)
 def test_library_agrees_with_schema_on_negatives(name: str) -> None:
     if name in documents.LIBRARY_ONLY_NEGATIVES:
-        pytest.skip("only the library can check a rule across manifest entries")
+        pytest.skip("only the library can check a rule across entries or fields")
     doc = documents.load_negative(name)
 
     assert (_negative_library_errors(name, doc) == []) == _negative_schema(name).is_valid(doc)
@@ -859,3 +865,66 @@ def test_attempts_show_requires_events_jsonl_by_path() -> None:
             entry["path"] = "foo.ndjson"
     assert not ATTEMPTS_SHOW_VALIDATOR.is_valid(show)
     assert documents.validate_attempts_show(show) != []
+
+
+def _queue_list_results() -> list[tuple[str, Any]]:
+    """Every ``queue list`` result carried by a successful consumer fixture."""
+    found = []
+    for name in FIXTURE_NAMES:
+        fixture = documents.load_fixture(name)
+        if "queue" not in fixture["argv"] or _fixture_classification(name) != "success":
+            continue
+        found.append((name, json.loads(fixture["stdout"])["result"]))
+    return found
+
+
+def test_queue_list_results_validate_against_schema_and_library() -> None:
+    results = _queue_list_results()
+
+    assert {name for name, _ in results} == {
+        "queue-list",
+        "queue-list-truncated",
+        "queue-list-incomplete",
+    }
+    for name, result in results:
+        assert QUEUE_LIST_VALIDATOR.is_valid(result), name
+        assert documents.validate_queue_list(result) == [], name
+
+
+def test_queue_list_fixtures_show_truncation_and_incompleteness() -> None:
+    results = dict(_queue_list_results())
+
+    whole = results["queue-list"]
+    assert whole["complete"] is True
+    assert len(whole["items"]) == whole["count"]["value"]
+    truncated = results["queue-list-truncated"]
+    assert len(truncated["items"]) < truncated["count"]["value"]
+    assert results["queue-list-incomplete"]["complete"] is False
+
+
+def test_queue_list_schema_patterns_match_library() -> None:
+    schema = documents.load_schema("queue-list")
+    item = schema["$defs"]["queue_item"]["properties"]
+
+    assert item["repository"]["pattern"] == documents.REPOSITORY_PATTERN
+    assert item["kind"]["enum"] == list(documents.QUEUE_ITEM_KINDS)
+    assert schema["properties"]["observed_at"]["pattern"] == documents.TIMESTAMP_PATTERN
+    assert schema["properties"]["items"]["maxItems"] == documents.QUEUE_LIST_MAX_ITEMS
+
+
+def test_harness_tracker_state_enums_match_library() -> None:
+    (request_rule,) = [
+        rule
+        for rule in HARNESS_REQUEST_SCHEMA["allOf"]
+        if rule["if"]["properties"]["verb"].get("const") == "set-tracker"
+    ]
+    (reply_rule,) = [
+        rule
+        for rule in HARNESS_REPLY_SCHEMA["allOf"]
+        if rule.get("if", {}).get("properties", {}).get("verb", {}).get("const") == "set-tracker"
+    ]
+    request_states = request_rule["then"]["properties"]["params"]["properties"]["state"]["enum"]
+    reply_states = reply_rule["then"]["properties"]["result"]["properties"]["state"]["enum"]
+
+    assert request_states == list(documents.TRACKER_STATES)
+    assert reply_states == list(documents.TRACKER_STATES)

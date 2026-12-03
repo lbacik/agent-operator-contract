@@ -2,7 +2,8 @@
 
 One definition of the contract argv grammar (spec section 6) that a producer
 uses to parse argv and get the first failure in the section 4.1 check order
-(``contract_mismatch`` -> ``usage`` -> ``unsupported`` -> ``invalid_argument``);
+(``contract_mismatch`` -> ``usage`` -> ``unsupported`` -> ``invalid_argument``;
+a mutation or ``queue list`` with ``--offline`` is ``unsupported``);
 envelope rendering (one JSON document plus a newline, compact, sorted keys);
 the ``error.code`` to exit code mapping, so a producer cannot pair a code with
 the wrong exit; and a case-insensitive ``--expect-repo`` comparison helper.
@@ -40,6 +41,7 @@ OPERATOR_CAPABILITIES: tuple[str, ...] = (
     "recovery-release",
     "errors-reset",
     "pool",
+    "queue",
 )
 """Every optional Operator Capability of spec section 5.1."""
 
@@ -55,6 +57,9 @@ MUTATIONS: frozenset[str] = frozenset(
     }
 )
 """Operations that commit an Operator Command (spec section 6.2)."""
+
+ONLINE_ONLY_READS: frozenset[str] = frozenset({"queue-list"})
+"""Reads that answer ``unsupported`` with ``--offline`` (spec section 6.1)."""
 
 _REQUEST_ID_PATTERN = re.compile(documents.REQUEST_ID_PATTERN)
 _REPOSITORY_PATTERN = re.compile(documents.REPOSITORY_PATTERN)
@@ -190,7 +195,7 @@ def parse_argv(
     except _Usage as exc:
         return ArgvFailure("usage", str(exc), {}, _echo_request_id(tokens))
     capability = required_capability(operation, arguments)
-    if offline and operation in MUTATIONS:
+    if offline and (operation in MUTATIONS or operation in ONLINE_ONLY_READS):
         return ArgvFailure(
             "unsupported",
             f"operation {operation!r} is not available offline",
@@ -261,6 +266,8 @@ def _parse_tokens(
         return _parse_recovery(tokens)
     if head == "errors":
         return _parse_errors(tokens)
+    if head == "queue":
+        return _parse_queue(tokens[1:])
     raise _Usage(f"unknown operation: {head!r}")
 
 
@@ -356,6 +363,25 @@ def _parse_attempts_list(tokens: list[str]) -> dict[str, Any]:
     return arguments
 
 
+def _parse_queue(tokens: list[str]) -> tuple[str, dict[str, Any], str | None, str | None]:
+    """Parse ``queue list [--limit N]`` (spec section 6.1, capability ``queue``)."""
+    if not tokens or tokens[0] != "list":
+        raise _Usage("queue requires 'list'")
+    arguments: dict[str, Any] = {}
+    rest = tokens[1:]
+    while rest:
+        token = rest[0]
+        if token != "--limit":
+            raise _Usage(f"unexpected argument for queue list: {token!r}")
+        if "limit" in arguments:
+            raise _Usage(f"repeated argument for queue list: {token!r}")
+        if len(rest) < 2 or rest[1] in _KNOWN_FLAGS:
+            raise _Usage(f"argument {token}: expected one argument")
+        arguments["limit"] = rest[1]
+        rest = rest[2:]
+    return "queue-list", arguments, None, None
+
+
 def _parse_attempts_export(tokens: list[str]) -> dict[str, Any]:
     if not tokens or tokens[0].startswith("--"):
         raise _Usage("attempts export requires an attempt ID")
@@ -428,6 +454,7 @@ def required_capability(operation: str, arguments: Mapping[str, Any]) -> str | N
         "recovery-retry": "recovery-retry",
         "recovery-release": "recovery-release",
         "errors-reset": "errors-reset",
+        "queue-list": "queue",
     }.get(operation)
 
 

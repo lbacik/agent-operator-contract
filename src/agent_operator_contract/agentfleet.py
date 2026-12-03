@@ -3,11 +3,14 @@
 ``agentfleet <operation> <instance> [arguments]`` manages a Fleet of Managed
 Instances through the operator contract. ``ls`` lists the Fleet from discovery
 labels and container state alone (no ``exec``) and flags duplicate instance
-names rather than hiding them. ``identity``, ``status`` and ``command`` relay
-the producer reply: human output by default, ``--json`` prints the producer's
-envelope verbatim. ``stop``, ``resume``, ``stop-after``, ``next-issue``,
-``handoff``, ``recovery-retry``, ``recovery-release`` and ``errors-reset``
-submit mutations: the request ID is
+names rather than hiding them. ``identity``, ``status``, ``command`` and
+``queue`` relay the producer reply: human output by default, ``--json`` prints
+the producer's envelope verbatim. ``queue`` reads a running instance only: like
+a mutation it is preceded by an ``identity`` read and refused before anything
+is sent when the instance does not advertise the ``queue`` capability.
+``stop``, ``resume``, ``stop-after``, ``next-issue``, ``handoff``,
+``recovery-retry``, ``recovery-release`` and ``errors-reset`` submit
+mutations: the request ID is
 generated before submission from a cryptographically secure source (or taken
 from ``--request-id``), ``--expect-repo`` is always supplied by the caller and
 never derived from the instance's identity, and an ``identity`` read precedes
@@ -1060,6 +1063,137 @@ def _run_attempts_show(
     return result.exit_code
 
 
+def _human_queue_list(result: object) -> str:
+    """Render a ``queue list`` result (spec section 7.7) for a terminal."""
+    if not isinstance(result, dict):
+        return "queue: <unreadable>\n"
+    count = result.get("count")
+    count_text = _format_figure_value(count)
+    items = result.get("items")
+    shown = items if isinstance(items, list) else []
+    lines = [f"queue_count: {count_text}"]
+    if result.get("complete") is False:
+        lines[0] += " (incomplete: the tracker was not read whole, a lower bound)"
+    lines.append(f"observed_at: {result.get('observed_at', '')}")
+    for entry in shown:
+        if not isinstance(entry, dict):
+            continue
+        kind = entry.get("kind")
+        label = {"issue": "issue", "pull_request": "pull request"}.get(str(kind), "unknown")
+        lines.append(
+            f"{entry.get('repository', '')}#{entry.get('number', '')} {label} "
+            f"lane {entry.get('lane', '')}"
+        )
+    value = count.get("value") if isinstance(count, dict) else None
+    if type(value) is int and len(shown) < value:
+        lines.append(f"showing {len(shown)} of {value}")
+    elif not shown:
+        lines.append("items: none")
+    return "\n".join(lines) + "\n"
+
+
+def _run_queue(
+    docker: str,
+    name: str,
+    use_json: bool,
+    limit: str | None = None,
+    context: str | None = None,
+    *,
+    timeout_override: float | None = None,
+    max_attempts: int = client.DEFAULT_MAX_ATTEMPTS,
+) -> int:
+    """Relay ``queue list`` from a running instance (spec sections 6.1 and 7.7).
+
+    The instance must be running: ``queue list`` is not available offline, so
+    a stopped instance is refused with ``client.instance_stopped`` before any
+    Docker call reaches it. An ``identity`` read precedes the read, and an
+    instance that does not advertise ``queue`` is refused with
+    ``client.unsupported_capability`` before ``queue list`` is sent.
+    """
+    operation = "queue list"
+    try:
+        fleet = _discover(
+            docker,
+            timeout=timeout_override if timeout_override is not None else client.DEFAULT_TIMEOUT,
+            max_attempts=max_attempts,
+            operation=operation,
+            context=context,
+        )
+    except client.ClientError as exc:
+        return _print_client_error(exc, use_json)
+    try:
+        instance = client.resolve(fleet, name)
+    except client.UnknownInstanceError as exc:
+        return _print_client_error(exc, use_json, {"instance": name})
+    except client.DuplicateInstanceError as exc:
+        return _print_client_error(exc, use_json, {"instance": name})
+    if instance.state != "running":
+        stopped = client.InstanceStoppedError(
+            name,
+            f"instance {name!r} is stopped; queue list reads a running instance only",
+        )
+        return _print_client_error(stopped, use_json, {"instance": name})
+    notify = _on_transport_retry(operation)
+    try:
+        identity_result = client.run_with_retry(
+            lambda: client.invoke(
+                docker,
+                instance,
+                ["identity"],
+                timeout=timeout_override if timeout_override is not None else client.READ_TIMEOUT,
+                context=context,
+            ),
+            max_attempts=max_attempts,
+            on_retry=notify,
+        )
+        identity_envelope = client.interpret(identity_result)
+    except client.ClientError as exc:
+        return _print_client_error(exc, use_json)
+    if identity_envelope["ok"] is not True:
+        return _print_producer_failure(
+            identity_envelope, identity_result.exit_code, use_json, identity_result.stdout
+        )
+    identity_doc = identity_envelope["result"]
+    assert isinstance(identity_doc, dict)
+    try:
+        client.ensure_mutation_allowed(identity_doc, "queue", what="queue list")
+    except client.ClientError as exc:
+        return _print_client_error(exc, use_json, {"instance": name})
+    argv = ["queue", "list"]
+    if limit is not None:
+        argv += ["--limit", limit]
+    timeout = timeout_override if timeout_override is not None else client.QUEUE_LIST_TIMEOUT
+    try:
+        result = client.run_with_retry(
+            lambda: client.invoke(docker, instance, argv, timeout=timeout, context=context),
+            max_attempts=max_attempts,
+            on_retry=notify,
+        )
+        envelope = client.interpret(result)
+    except client.ClientError as exc:
+        return _print_client_error(exc, use_json)
+    if use_json:
+        sys.stdout.buffer.write(result.stdout)
+        sys.stdout.buffer.flush()
+        return result.exit_code
+    if envelope["ok"] is True:
+        sys.stdout.write(_human_queue_list(envelope["result"]))
+        return 0
+    error = envelope["error"]
+    assert isinstance(error, dict)
+    details = error.get("details")
+    reason = details.get("reason") if isinstance(details, dict) else None
+    suffix = ""
+    if error.get("code") == "unavailable":
+        # An open set (spec section 4): a reason this version does not define
+        # and that is not an engine's native.<name> renders as unknown.
+        native = isinstance(reason, str) and reason.startswith("native.")
+        shown = reason if native else _display_enum(reason, documents.UNAVAILABLE_REASONS)
+        suffix = f" (reason: {shown})"
+    sys.stderr.write(f"agentfleet: {error.get('code')}: {error.get('message')}{suffix}\n")
+    return result.exit_code
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         doc = client.ClientError("client.usage", message).document()
@@ -1156,6 +1290,10 @@ _MUTATION_TIMEOUT_HELP = (
     "consumer timeout in seconds for one Docker call "
     "(flag wins, then $AGENTFLEET_MUTATION_TIMEOUT, then $AGENTFLEET_TIMEOUT, "
     "then the §3.3 default of 15 s)"
+)
+_QUEUE_TIMEOUT_HELP = (
+    "consumer timeout in seconds for one Docker call "
+    "(flag wins, then $AGENTFLEET_TIMEOUT, then the §3.3 default of 30 s for queue list)"
 )
 _EXPORT_TIMEOUT_HELP = (
     "progress timeout in seconds without bytes "
@@ -1360,6 +1498,19 @@ def _build_parser() -> argparse.ArgumentParser:
     command_parser.add_argument("--json", dest="json", action="store_true")
     _add_docker_arguments(command_parser)
     _add_timeout_arguments(command_parser, timeout_help=_READ_TIMEOUT_HELP)
+    queue_parser = sub.add_parser(
+        "queue", help="list the tracker items a running instance would claim (Queue Count)"
+    )
+    queue_parser.add_argument("instance", help="instance name from the discovery labels")
+    queue_parser.add_argument(
+        "--limit",
+        dest="limit",
+        default=None,
+        help="list at most N items (1 to 100, default 100); the Queue Count is never capped",
+    )
+    queue_parser.add_argument("--json", dest="json", action="store_true")
+    _add_docker_arguments(queue_parser)
+    _add_timeout_arguments(queue_parser, timeout_help=_QUEUE_TIMEOUT_HELP)
     attempts_parser = sub.add_parser(
         "attempts", help="browse Attempt Archives (list, show, export)"
     )
@@ -1581,6 +1732,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             str(args.instance),
             str(args.request_id),
             use_json,
+            context,
+            timeout_override=timeout_override,
+            max_attempts=max_attempts,
+        )
+    if args.operation == "queue":
+        return _run_queue(
+            docker,
+            str(args.instance),
+            use_json,
+            args.limit if isinstance(getattr(args, "limit", None), str) else None,
             context,
             timeout_override=timeout_override,
             max_attempts=max_attempts,

@@ -56,7 +56,7 @@ else:
 
 ## Install `agentfleet`
 
-`agentfleet` is the host-side client: `ls`, `identity`, `status`, every mutation, `command` and `attempts list|show|export`, online or as an Offline Read of a stopped instance.
+`agentfleet` is the host-side client: `ls`, `identity`, `status`, every mutation, `command` and `attempts list|show|export`, online or as an Offline Read of a stopped instance, and `queue` (the Queue Count and queued items of a running instance that advertises the `queue` capability).
 
 ```text
 uv tool install "agent-operator-contract @ git+https://github.com/lbacik/agent-operator-contract@v1.2.2"
@@ -86,7 +86,7 @@ Every subcommand accepts `--timeout <seconds>` and `--max-attempts <n>`:
 
 | Flag | Environment | Default (§3.3) |
 | --- | --- | --- |
-| `--timeout` | `$AGENTFLEET_TIMEOUT` (every operation; for mutations `$AGENTFLEET_MUTATION_TIMEOUT` wins when set) | discovery and `identity` 10 s, mutations 15 s, `attempts list`/`show` 15 s, export 30 s without progress |
+| `--timeout` | `$AGENTFLEET_TIMEOUT` (every operation; for mutations `$AGENTFLEET_MUTATION_TIMEOUT` wins when set) | discovery and `identity` 10 s, mutations 15 s, `attempts list`/`show` 15 s, export 30 s without progress, `queue` 30 s |
 | `--max-attempts` | `$AGENTFLEET_MAX_ATTEMPTS` | 3 |
 
 Resolution order is flag, then the class-specific variable (today only

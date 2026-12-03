@@ -20,7 +20,7 @@ import time
 import uuid
 from typing import Any
 
-HARNESS_VERSION = "1.1"
+HARNESS_VERSION = "1.2"
 
 KNOWN_VERBS = (
     "setup",
@@ -38,6 +38,7 @@ KNOWN_VERBS = (
     "grow-archive",
     "defer-publication",
     "fail-finalization",
+    "set-tracker",
 )
 
 KNOWN_CAPABILITIES = (
@@ -48,6 +49,7 @@ KNOWN_CAPABILITIES = (
     "recovery-release",
     "errors-reset",
     "pool",
+    "queue",
 )
 
 NATIVE_OUTCOMES = (
@@ -59,6 +61,9 @@ NATIVE_OUTCOMES = (
 )
 
 HOLD_POINTS = ("before-claim", "after-claim", "native-phase", "after-outcome")
+
+TRACKER_STATES = ("ok", "unavailable", "partial")
+"""Every ``set-tracker`` state; the stub's fake tracker simulates all three."""
 
 CRASH_POINTS = (
     "between-commit-and-reply",
@@ -165,7 +170,8 @@ _FRESH_DOC = (
     '"error_guard":false,"hold":null,"intake":"open","issues":{},'
     '"last_finished":null,"last_halt":null,'
     '"next_sequence":1,"pending_stop":null,"priority":null,"recent_events":[],'
-    '"recovery_pending":false,"startup_hold":false,"stop_plan":null}'
+    '"recovery_pending":false,"startup_hold":false,"stop_plan":null,'
+    '"tracker":{"state":"ok"}}'
 )
 
 
@@ -958,6 +964,46 @@ def _do_fail_finalization(
     return _ok(verb, {"armed": True})
 
 
+def _do_set_tracker(
+    verb: str, params: dict[str, Any], instance: dict[str, Any]
+) -> tuple[str, int]:
+    """Set how the fake tracker answers ``queue list`` (spec section 15.1, harness 1.2).
+
+    ``unavailable`` makes the following reads fail with ``reason``; ``partial``
+    cuts them short (``complete: false``); ``ok`` restores whole reads.
+    """
+    for key in params:
+        if key not in ("state", "reason"):
+            return _error(
+                verb, "usage", f"harness 'set-tracker' has an unexpected parameter: {key!r}"
+            )
+    state = params.get("state")
+    if state not in TRACKER_STATES:
+        return _error(verb, "usage", "harness 'set-tracker' state must name a tracker state")
+    reason = params.get("reason")
+    if state == "unavailable":
+        if not isinstance(reason, str) or not reason:
+            return _error(
+                verb, "usage", "harness 'set-tracker' requires a non-empty reason when unavailable"
+            )
+    elif "reason" in params:
+        return _error(verb, "usage", "harness 'set-tracker' takes a reason only when unavailable")
+    tracker: dict[str, Any] = {"state": state}
+    if reason is not None:
+        tracker["reason"] = reason
+    container = str(instance["container"])
+    payload = json.dumps(tracker)
+    body = (
+        f"doc['tracker']=json.loads({payload!r})\n"
+        "_save(doc)\n"
+        "print(json.dumps({'state':doc['tracker']['state']}))\n"
+    )
+    reply, problem = _exec_mutation(container, body)
+    if reply is None:
+        return _error(verb, "failed", problem)
+    return _ok(verb, {"state": str(reply["state"])})
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 2:
         text, exit_code = _error(None, "usage", "expected: <harness> <verb> '<request-json>'")
@@ -1032,6 +1078,9 @@ def main(argv: list[str]) -> int:
         elif verb == "fail-finalization":
             assert instance is not None
             text, exit_code = _do_fail_finalization(verb, params, instance)
+        elif verb == "set-tracker":
+            assert instance is not None
+            text, exit_code = _do_set_tracker(verb, params, instance)
         else:  # pragma: no cover - KNOWN_VERBS is exhaustive above.
             text, exit_code = _error(
                 verb, "unsupported", f"stub harness does not implement {verb!r}",

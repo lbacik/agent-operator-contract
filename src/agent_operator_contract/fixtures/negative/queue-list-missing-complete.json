@@ -1,0 +1,22 @@
+{
+  "items": [
+    {
+      "repository": "example-owner/example-repo",
+      "kind": "issue",
+      "number": 42,
+      "lane": "sweep"
+    },
+    {
+      "repository": "example-owner/example-repo",
+      "kind": "pull_request",
+      "number": 51,
+      "lane": "relay"
+    }
+  ],
+  "count": {
+    "value": 2,
+    "unit": "count",
+    "basis": "measured"
+  },
+  "observed_at": "2026-11-06T09:12:03Z"
+}

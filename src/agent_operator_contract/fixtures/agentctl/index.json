@@ -234,6 +234,30 @@
     "attempts-export-not-found": {
       "classification": "not_found",
       "note": "Exit 5, not_found: unknown Attempt ID for attempts export before streaming starts."
+    },
+    "queue-list": {
+      "classification": "success",
+      "note": "Exit 0, ok:true with a whole read: three items, count 3, complete."
+    },
+    "queue-list-incomplete": {
+      "classification": "success",
+      "note": "Exit 0, ok:true with complete:false: the tracker read was cut short, so count is a lower bound."
+    },
+    "queue-list-offline": {
+      "classification": "unsupported",
+      "note": "Exit 3, unsupported with details.mode offline: queue list is not available offline."
+    },
+    "queue-list-truncated": {
+      "classification": "success",
+      "note": "Exit 0, ok:true with --limit 2: two items of a Queue Count of 5; the list is truncated, the count is not."
+    },
+    "queue-list-unavailable": {
+      "classification": "rejection",
+      "note": "Exit 8, unavailable with details.reason: the tracker could not be read; a coherent, retryable producer answer, never a zero count."
+    },
+    "queue-list-unsupported": {
+      "classification": "unsupported",
+      "note": "Exit 3, unsupported: the instance does not advertise the `queue` capability."
     }
   }
 }

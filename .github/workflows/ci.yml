@@ -41,7 +41,7 @@ jobs:
           STUB_PRODUCER_IMAGE=stub-producer:ci \
             uv run --locked python -m agent_operator_contract.producer_suite \
               --harness ./stub-producer/harness \
-              --capabilities stop-after,next-issue,operator-handoff,recovery-retry,recovery-release,errors-reset,pool \
+              --capabilities stop-after,next-issue,operator-handoff,recovery-retry,recovery-release,errors-reset,pool,queue \
               --require-all
       # Core only: unsupported-capability probes every optional operation.
       - name: Producer suite, core only

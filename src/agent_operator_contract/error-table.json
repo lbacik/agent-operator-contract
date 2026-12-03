@@ -48,5 +48,10 @@
     "exit_code": 7,
     "retryable": true,
     "meaning": "The engine answered but could not serve the request. For a mutation, ambiguous unless details.stored is false."
+  },
+  "unavailable": {
+    "exit_code": 8,
+    "retryable": true,
+    "meaning": "The tracker could not be read (queue list); details.reason says why. Never answered as a zero Queue Count."
   }
 }

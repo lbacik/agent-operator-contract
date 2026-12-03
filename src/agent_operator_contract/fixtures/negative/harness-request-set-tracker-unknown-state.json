@@ -1,0 +1,6 @@
+{
+  "verb": "set-tracker",
+  "params": {
+    "state": "flaky"
+  }
+}

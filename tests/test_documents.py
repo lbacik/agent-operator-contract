@@ -23,6 +23,7 @@ SPEC_SECTION_4: dict[str, dict[str, object]] = {
     "not_found": {"exit_code": 5, "retryable": False},
     "agent_unreachable": {"exit_code": 6, "retryable": True},
     "internal": {"exit_code": 7, "retryable": True},
+    "unavailable": {"exit_code": 8, "retryable": True},
 }
 
 
@@ -428,6 +429,7 @@ def test_resource_loaders_expose_package_data() -> None:
         "attempts-show",
         "contract-event",
         "export-manifest",
+        "queue-list",
     }
     for name in documents.SCHEMA_NAMES:
         schema = documents.load_schema(name)
@@ -725,3 +727,130 @@ def test_validate_export_manifest_accepts_a_path_filtered_result_without_its_cal
     manifest = {"contract": "1.2", "attempt": show["attempt"], "files": files}
 
     assert documents.validate_export_manifest(manifest) == []
+
+
+def _queue_list(**changes: Any) -> dict[str, Any]:
+    doc: dict[str, Any] = {
+        "items": [
+            {"repository": "acme/widgets", "kind": "issue", "number": 42, "lane": "sweep"},
+            {"repository": "acme/widgets", "kind": "pull_request", "number": 51, "lane": "relay"},
+        ],
+        "count": {"value": 5, "unit": "count", "basis": "measured"},
+        "complete": True,
+        "observed_at": "2026-11-06T09:12:03Z",
+    }
+    doc.update(changes)
+    return doc
+
+
+def test_validate_queue_list_accepts_a_truncated_and_an_incomplete_list() -> None:
+    assert documents.validate_queue_list(_queue_list()) == []
+    assert documents.validate_queue_list(_queue_list(complete=False)) == []
+    empty = _queue_list(items=[], count={"value": 0, "unit": "count", "basis": "measured"})
+    assert documents.validate_queue_list(empty) == []
+
+
+def test_validate_queue_list_ignores_unknown_fields() -> None:
+    doc = _queue_list(native_budget_ms=900)
+    doc["items"][0]["title"] = "Add CSV export"
+
+    assert documents.validate_queue_list(doc) == []
+
+
+@pytest.mark.parametrize(
+    "count",
+    [
+        {"value": 5, "unit": "tokens", "basis": "measured"},
+        {"value": 5, "unit": "count", "basis": "estimated"},
+        {"value": None, "unit": "count", "basis": "unavailable"},
+        {"value": 2.5, "unit": "count", "basis": "measured"},
+        {"value": -1, "unit": "count", "basis": "measured"},
+        {"value": True, "unit": "count", "basis": "measured"},
+    ],
+)
+def test_validate_queue_list_requires_a_measured_whole_count(count: dict[str, Any]) -> None:
+    assert documents.validate_queue_list(_queue_list(count=count)) != []
+
+
+def test_validate_queue_list_rejects_more_items_than_count() -> None:
+    doc = _queue_list(count={"value": 1, "unit": "count", "basis": "measured"})
+
+    assert "queue list result.items must not be longer than count" in (
+        documents.validate_queue_list(doc)
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("repository", "widgets"),
+        ("kind", "discussion"),
+        ("number", 0),
+        ("number", "42"),
+        ("lane", ""),
+        ("lane", None),
+    ],
+)
+def test_validate_queue_list_checks_each_item(key: str, value: Any) -> None:
+    doc = _queue_list()
+    doc["items"][1][key] = value
+
+    assert documents.validate_queue_list(doc) != []
+
+
+def test_validate_queue_list_bounds_items_and_requires_every_key() -> None:
+    item = {"repository": "acme/widgets", "kind": "issue", "number": 1, "lane": "sweep"}
+    over = _queue_list(
+        items=[dict(item, number=n) for n in range(1, 102)],
+        count={"value": 101, "unit": "count", "basis": "measured"},
+    )
+    assert documents.validate_queue_list(over) != []
+    for key in ("items", "count", "complete", "observed_at"):
+        doc = _queue_list()
+        del doc[key]
+        assert documents.validate_queue_list(doc) != [], key
+    assert documents.validate_queue_list(_queue_list(observed_at="yesterday")) != []
+    assert documents.validate_queue_list(_queue_list(complete="no")) != []
+    assert documents.validate_queue_list([]) != []
+
+
+def test_unavailable_requires_a_reason_and_is_retryable() -> None:
+    reason = {"reason": "tracker_unreachable"}
+    assert (
+        documents.validate_envelope(
+            _error_envelope(code="unavailable", retryable=True, details=reason)
+        )
+        == []
+    )
+    native = {"reason": "native.github_secondary_limit"}
+    assert (
+        documents.validate_envelope(
+            _error_envelope(code="unavailable", retryable=True, details=native)
+        )
+        == []
+    )
+    assert documents.validate_envelope(_error_envelope(code="unavailable", retryable=True)) != []
+    assert (
+        documents.validate_envelope(
+            _error_envelope(code="unavailable", retryable=True, details={"reason": ""})
+        )
+        != []
+    )
+    assert (
+        documents.validate_envelope(
+            _error_envelope(code="unavailable", retryable=False, details=reason)
+        )
+        != []
+    )
+
+
+def test_unavailable_is_a_coherent_producer_answer() -> None:
+    fixture = documents.load_fixture("queue-list-unavailable")
+
+    assert fixture["exit_code"] == 8
+    assert documents.classify_fixture(fixture) == "rejection"
+    assert set(documents.UNAVAILABLE_REASONS) == {
+        "tracker_unreachable",
+        "credentials_missing",
+        "rate_limited",
+    }

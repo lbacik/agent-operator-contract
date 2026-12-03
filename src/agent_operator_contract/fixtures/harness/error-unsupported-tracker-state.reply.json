@@ -1,0 +1,13 @@
+{
+  "harness": "1.2",
+  "verb": "set-tracker",
+  "ok": false,
+  "error": {
+    "code": "unsupported",
+    "message": "this engine cannot cut a tracker read short",
+    "details": {
+      "what": "tracker-state",
+      "name": "partial"
+    }
+  }
+}
