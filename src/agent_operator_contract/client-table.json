@@ -42,12 +42,12 @@
   "client.instance_stopped": {
     "exit_code": 1,
     "retryable": false,
-    "meaning": "The instance is stopped; a mutation is never sent to a stopped instance, and queue list reads only a running one. Read the rest offline instead."
+    "meaning": "The instance is stopped; a mutation is never sent to a stopped instance. Read it offline, or probe its queue list, instead."
   },
   "client.instance_running": {
     "exit_code": 1,
     "retryable": false,
-    "meaning": "The container is still running; an Offline Read of a running container is refused."
+    "meaning": "The container is still running, or its state cannot be read; an Offline Read or a Probe of it is refused."
   },
   "client.export_torn": {
     "exit_code": 7,

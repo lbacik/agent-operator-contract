@@ -1,6 +1,6 @@
 # Operator contract, major version 1
 
-**Status:** final for `v1.0.0`; clarified in `v1.0.2`, `v1.2.1` and `v1.2.2`; minor version 1.1 in `v1.1.0` and 1.2 in `v1.2.0` (§5.2). The tag `v1.0.0` carries this text together with the JSON Schemas, fixtures, conformance suite, shared library and `agentfleet` (adoption step 1 in [the adoption plan](./adoption-plan.md)). From `v1.0.0` on, the [JSON Schemas](../src/agent_operator_contract/schemas/) are normative for document shape and this prose is normative for semantics; where they would disagree on shape, the schema wins and the disagreement is a defect to fix in a patch release.
+**Status:** final for `v1.0.0`; clarified in `v1.0.2`, `v1.2.1` and `v1.2.2`; minor version 1.1 in `v1.1.0`, 1.2 in `v1.2.0` and 1.3 in `v1.3.0` (§5.2). The tag `v1.0.0` carries this text together with the JSON Schemas, fixtures, conformance suite, shared library and `agentfleet` (adoption step 1 in [the adoption plan](./adoption-plan.md)). From `v1.0.0` on, the [JSON Schemas](../src/agent_operator_contract/schemas/) are normative for document shape and this prose is normative for semantics; where they would disagree on shape, the schema wins and the disagreement is a defect to fix in a patch release.
 
 **Provenance.** Agreed with the owner in [What versioned operator contract and adoption plan should all four repositories implement?](https://github.com/lbacik/coding-agent/issues/192), building on [What common operator capabilities define an Agent Forge-compatible agent?](https://github.com/lbacik/coding-agent/issues/190#issuecomment-6680989084) (the capability surface) and [Where should the shared agent interface live, and what should it own?](https://github.com/lbacik/coding-agent/issues/191#issuecomment-6681592096) (the repository allocation). Source facts were read at simple-coding-agent `38aaee1`, coding-agent `9a13c34`, agent-forge `04d6eff` and agent-dashboard `b1e5ff4`.
 
@@ -19,7 +19,7 @@ The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119. Terms in *
 9. [Observation semantics](#9-observation-semantics)
 10. [Contract Events](#10-contract-events)
 11. [Attempt Archives, sealing and export](#11-attempt-archives-sealing-and-export)
-12. [Offline Read](#12-offline-read)
+12. [Stopped instances: Offline Read and Probe](#12-stopped-instances-offline-read-and-probe)
 13. [Security and redaction](#13-security-and-redaction)
 14. [Failure, restart and race scenarios](#14-failure-restart-and-race-scenarios)
 15. [Conformance](#15-conformance)
@@ -54,7 +54,7 @@ Contract images MUST NOT carry the legacy `io.github.lbacik.simple-coding-agent.
 
 - The contract CLI MUST be executable at **`/usr/local/bin/agentctl`** by the exec user, also when the root filesystem is read-only.
 - It MUST run without a TTY and without network access for Offline Read operations.
-- Durable state MUST live on one or more Docker volumes declared by the image or deployment. Offline Read (§12) mounts all of them read-only.
+- Durable state MUST live on one or more Docker volumes declared by the image or deployment. Offline Read and the Probe (§12) mount all of them read-only.
 - No restart policy is imposed. coding-agent keeps `restart: "no"`.
 - No published port, no HTTP endpoint and no shared secret token are part of the contract.
 
@@ -80,7 +80,7 @@ docker run --rm --network none --user <exec-user> \
   --entrypoint /usr/local/bin/agentctl <image-id> --contract 1 --offline <operation> [arguments]
 ```
 
-The image ID and the volume mounts are taken from `docker inspect` of the stopped container. See §12.
+The image ID and the volume mounts are taken from `docker inspect` of the stopped container. See §12.1.
 
 ### 3.3 Time bounds
 
@@ -92,9 +92,31 @@ The image ID and the volume mounts are taken from `docker inspect` of the stoppe
 | `attempts export` | start streaming within 5 s | no total bound; 30 s without progress |
 | `queue list` | answer within 20 s; when the budget runs out, answer with what was read so far and `complete: false` (§7.7) | 30 s |
 
+A Probe (§3.4) has the `queue list` budgets. Its consumer timeout bounds the whole `docker run` call, container start included.
+
 These consumer timeouts are defaults that a consumer MAY let the operator override per call (for example a flag or an environment variable); an override bounds one Docker call, not the whole command.
 
 A consumer timeout is an ambiguous outcome for a mutation (§8.4).
+
+### 3.4 Probe
+
+Since 1.3, a stopped instance's `queue list` is read through a **Probe**:
+
+```text
+docker run --rm --user <exec-user> \
+  --network <network>                                   # once per network of the stopped container
+  -e <NAME>                                             # once per variable of the container's environment
+  --mount type=volume,src=<volume>,dst=<path>,readonly  # once per volume, as for Offline Read
+  --entrypoint /usr/local/bin/agentctl <image-id> \
+  --contract 1 --probe queue list [--limit N] -- <original command arguments>
+```
+
+- Every value comes from `docker inspect` of the stopped container: the image ID, the exec user, its networks (`NetworkSettings.Networks`), its environment (`Config.Env`), its volumes and its command arguments (`Config.Cmd`). The mounts are exactly those of an Offline Read (§3.2).
+- The original entrypoint is deliberately not used, because it would start the engine. `agentctl` receives the original command arguments after `--`, so the producer can read the configuration they carry.
+- Environment values reach Docker only through the `docker run` process environment: the consumer sets each variable in that process's own environment and passes `-e <NAME>` without a value. A value never appears in argv (§13). A consumer MAY leave out a variable its own Docker CLI reads, such as `PATH`, `HOME`, a `DOCKER_*` name or a dynamic-loader name (`LD_*`, `DYLD_*`), so the Probe does not redirect the CLI; the Probe then runs with the image's value of that variable.
+- A Probe needs Docker Engine 25 or later, which accepts several `--network` flags on `docker run`. On an older engine Docker fails with exit 125, which is already a Transport Failure (§4).
+
+The argv grammar gains two tokens for it. `--probe` takes the place of `--offline`, right after `--contract <major>`; the two exclude each other. Under `--probe`, the first `--` that stands where an option would ends the contract argv: everything after it belongs to the producer, is passed as its original command arguments and is not validated by the contract. A flag's value of `--` stays that value. Without `--probe`, `--` is never a separator: it is `usage` unless it is a flag's value, as in 1.2. `--probe` together with `--offline` is `usage`. The Probe's obligations are in §12.2.
 
 ## 4. Reply envelope, errors and exit codes
 
@@ -140,6 +162,8 @@ A producer evaluates a call in this order and stops at the first failure: `--con
 
 `queue list` is a read, so its order is shorter: `--contract` major → argv grammar (`usage`) → capability, or `--offline` (`unsupported`) → the `--limit` value (`invalid_argument`) → the tracker read (`unavailable`).
 
+A Probe (§3.4) is evaluated in this order: `--contract` major → argv grammar (`usage`, including `--probe` with `--offline` and `--` without `--probe`) → mode (`unsupported` with `details.mode: "probe"` for any operation other than `queue list`) → capability (`unsupported`) → the `--limit` value (`invalid_argument`) → state (`rejected` with `details.reason: "instance_running"`) → the tracker read (`unavailable`).
+
 ## 5. Versions and Operator Capabilities
 
 - The contract version is `major.minor`. A minor adds optional capabilities, optional fields or new error `details`; it never removes or retypes a field, never changes a meaning, and never makes an optional field required. A major is breaking.
@@ -162,7 +186,7 @@ The mandatory core is never listed; it is implied by the major. `identity.capabi
 | `recovery-release` | `recovery release <attempt> --saved-at <location>` | |
 | `errors-reset` | `errors reset` | |
 | `pool` | — (declaration only) | Declaration only. The producer coordinates its Claims with other Managed Instances of the same Backend on its Target Repository. |
-| `queue` | `queue list [--limit N]` | Since 1.3. Reads the instance's **Queue Count** and the tracker items behind it (§7.7). Online only. |
+| `queue` | `queue list [--limit N]` | Since 1.3. Reads the instance's **Queue Count** and the tracker items behind it (§7.7). Online, or through a Probe of a stopped instance (§3.4, §12.2); never offline. |
 
 A consumer SHOULD hide or refuse an operation whose capability is not advertised, before submitting it. A producer MUST still answer `unsupported` (exit 3) if one arrives.
 
@@ -173,6 +197,7 @@ A consumer SHOULD hide or refuse an operation whose capability is not advertised
 | 1.0 | `v1.0.0` | The major-1 baseline. |
 | 1.1 | `v1.1.0` | `Budget.by_origin` (§7.2); the standard optional figures `context_threshold`, `subagents_running` and `subagents_ended` and normative definitions of the context figures (§9.2); the coding-agent mapping of the context figures (§16). |
 | 1.2 | `v1.2.0` | The optional `ManifestEntry` fields `at`, `call_id`, `tool`, `origin` and `conversation` that link Tool Invocations and model outputs (§7.6); the consumer rule for pairing and ordering them (§11.1); both backends' mappings (§16). |
+| 1.3 | `v1.3.0` | The optional `queue` capability and its read `queue list` with the `QueueList` result (§5.1, §6.1, §7.7); the error code `unavailable` (§4); the Probe, which reads a stopped instance's `queue list` with `--probe` and the `--` separator (§3.4, §12.2); Conformance Harness protocol 1.2 with `set-tracker` (§15.1). |
 
 **Provenance of 1.1.** Agreed with the owner in [What changes in the operator contract carry the new token figures, and in which version?](https://github.com/lbacik/coding-agent/issues/560#issuecomment-7040351162). Every change adds an optional field or figure, so a 1.0 consumer reads a 1.1 producer unchanged and a 1.1 consumer reads a 1.0 producer with the new fields absent; the only removal is the backend-specific `native.context_estimate_tokens`. The §9.2 definitions match what simple-coding-agent already reports (its `context_window` is the model's window), and `context_threshold` stays optional for it.
 
@@ -180,13 +205,15 @@ coding-agent's figure meanings move with its 1.1 producer, through its backend m
 
 **Provenance of 1.2.** Agreed with the owner in [Operator contract 1.2: link tool-call artifacts in the manifest](https://github.com/lbacik/agent-operator-contract/issues/47). Before 1.2 the contract named the `tool_call`, `tool_result` and `model_output` kinds but not how they relate, so a consumer could pair a call with its result only by reverse-engineering each backend's file names or event text, which §11.1 forbids. Every change adds an optional field: a 1.1 consumer ignores the new fields (§5) and reads a 1.2 producer unchanged, and a 1.2 consumer reads a 1.0 or 1.1 producer with the fields absent and shows its artifacts unpaired. Standardising the `transcript` record shape and new Contract Events for tool calls are out of scope: the manifest is the verified source, and a consumer merges it with `events.jsonl` by time.
 
+**Provenance of 1.3.** Agreed with the owner in [Define Queue Count for running and stopped Workers](https://github.com/lbacik/agent-orchestrator/issues/3#issuecomment-7340247532) and settled in [Operator contract 1.3: queue capability and Probe mode](https://github.com/lbacik/agent-operator-contract/issues/57); the Probe is recorded in [ADR 0008](./adr/0008-stopped-instances-are-probed-for-their-queue-with-their-network-and-environment.md). An orchestrator that keeps only a few Managed Instances running needs each instance's Queue Count, also of a stopped one, to decide which to start next, and only the engine can compute it. Every change is optional or new: a 1.2 consumer never calls `queue list`, because it does not know the `queue` capability, so it never meets `unavailable` or a Probe reply; a 1.3 consumer reads a 1.2 producer unchanged and finds `queue` not advertised, online and in an Offline Read of `identity`, so it neither sends `queue list` nor probes. A producer that predates the Probe answers `--probe` with `usage`, which carries no meaning beyond that.
+
 **Clarified in 1.2.1.** Agreed with the owner in [State the token-bucket relationship normatively](https://github.com/lbacik/agent-operator-contract/issues/50). Before 1.2.1 §7.2 never said whether `input_tokens` includes the cache buckets, and producers read the gap both ways: one backend reported cache-inclusive input while the contract's own 1.1 fixture used disjoint values, so consumers derived different cache-hit ratios from the same spend. The clarification states the disjoint reading normatively (§7.2), defines `budget.raw_tokens` as the four token buckets summed, and defines `cache_hit_rate` from the `main` cell (§9.2). It changes no shape and no minor: `identity.contract` stays `1.2`, and a producer whose provider input is cache-inclusive subtracts the cache buckets through its backend mapping (§16).
 
 **Corrected in 1.2.2.** Agreed with the owner in [Drop the deployment-adapter "refuse a second instance" rule from the `pool` capability](https://github.com/lbacik/agent-operator-contract/issues/53). Before 1.2.2 the `pool` row of §5.1 said that without `pool` "a deployment adapter MUST refuse a second instance for the same Target Repository on the host". The correction drops that deployment-adapter rule and defines what `pool` declares: the producer coordinates its Claims with other Managed Instances of the same Backend on its Target Repository. No producer or consumer obligation changes: `identity.contract` stays `1.2`, and the minor table above is unchanged. See [ADR 0007](./adr/0007-the-contract-does-not-limit-managed-instances-per-target-repository.md).
 
 ## 6. Operations
 
-Every operation is `agentctl --contract 1 [--offline] <operation>`. Operations not available offline answer `unsupported` with `--offline`.
+Every operation is `agentctl --contract 1 [--offline | --probe] <operation>`. Operations not available offline answer `unsupported` with `--offline`; under `--probe` (§3.4) every operation other than `queue list` answers `unsupported`.
 
 ### 6.1 Reads
 
@@ -198,7 +225,7 @@ Every operation is `agentctl --contract 1 [--offline] <operation>`. Operations n
 | `attempts list [--limit N] [--before <cursor>]` | yes | `{"attempts": [AttemptSummary], "next_cursor": string\|null}`, newest first. `N` defaults to 20, maximum 100. The cursor is opaque. |
 | `attempts show <attempt-id>` | yes | `{"attempt": AttemptSummary, "manifest": [ManifestEntry]}` |
 | `attempts export <attempt-id> [--path <path>]...` | yes | A tar stream (§11.3). |
-| `queue list [--limit N]` | no | [`QueueList`](#77-queuelist), capability `queue`. `N` defaults to 100, minimum 1, maximum 100. |
+| `queue list [--limit N]` | no | [`QueueList`](#77-queuelist), capability `queue`. `N` defaults to 100, minimum 1, maximum 100. A stopped instance is read through a Probe (§3.4). |
 
 ### 6.2 Mutations
 
@@ -436,7 +463,7 @@ lane                  string            non-empty, backend-native and opaque
 - `lane` names the way the engine reaches a Claim on the item (for example coding-agent's `sweep`, `pickup`, `relay` or `resume`). It is backend-native and opaque, for display only like `native_phase`, and carries no `native.` prefix. Consumers MUST NOT drive behavior from it.
 - A tracker that cannot be read is `unavailable` (§4), never a zero `count`. An unknown Queue Count is never zero.
 - `queue list` has no side effects: it takes no engine lock, writes nothing, opens no Claim and does not serialize with the Claim boundary, so a Claim may open or close while it reads. It is the only read allowed tracker network I/O. The §9.1 rule for `identity`, `status` and `command` is unchanged.
-- `queue list` is not available offline: with `--offline` it answers `unsupported` (§6).
+- `queue list` is not available offline: with `--offline` it answers `unsupported` (§6). A stopped instance's `queue list` is read through a Probe (§3.4, §12.2), which answers with the same `QueueList`.
 
 JSON Schema cannot express that `items` is never longer than `count`. The [`queue-list` schema](../src/agent_operator_contract/schemas/queue-list.schema.json) checks the shape; `agent_operator_contract.documents` also checks the length, and a consumer that knows the Target Repository compares each `repository` with it.
 
@@ -563,9 +590,11 @@ An archive is **Sealed** when its evidence set is complete and immutable: the At
 - An error detected before streaming starts produces the JSON envelope and a non-zero exit. A non-zero exit after streaming started means the consumer MUST discard the output.
 - A file whose content does not match its manifest `sha256` (possible only for an unsealed archive) MUST be treated by the consumer as a torn read and fetched again.
 
-## 12. Offline Read
+## 12. Stopped instances: Offline Read and Probe
 
-A stopped Managed Instance remains observable without starting its engine, which would resume work.
+A stopped Managed Instance remains observable without starting its engine, which would resume work. An Offline Read serves the read-only part of the contract from its volume with no network; a Probe reads only its Queue Count, with its network and environment.
+
+### 12.1 Offline Read
 
 - The consumer MUST check `docker inspect` that the container is not running, then runs the image with every volume of the container mounted read-only and with no network (§3.2).
 - The producer MUST serve `identity`, `status` (with `instance.state: "stopped"`, `last_halt`, `last_finished`, `recent_commands`), `command`, `attempts list`, `attempts show` and `attempts export` from the volume alone, without taking the volume lock and without writing anything.
@@ -573,11 +602,21 @@ A stopped Managed Instance remains observable without starting its engine, which
 - Mutations and `queue list` answer `unsupported` offline.
 - `recent_events` offline MAY be empty; the per-Attempt `events.jsonl` remains available.
 
+### 12.2 Probe
+
+Since 1.3, a stopped instance's `queue list` is read through a Probe (§3.4), in a throwaway container of the same image with the container's network, environment and command arguments.
+
+- **Consumer.** The consumer MUST check with `docker inspect`, right before it runs the Probe, that the container is not running, and MUST NOT probe a container that is running or whose state it cannot read. It first reads `identity` through an Offline Read (§12.1) and probes only when `identity.capabilities` lists `queue`. A producer that predates `--probe` answers `usage`, which carries no meaning beyond that.
+- **Producer.** In Probe mode the producer MUST take no volume lock, write nothing, open no Claim and need no model credentials. It answers only `queue list`, with the same `QueueList` it would answer online from the same volume and tracker (§7.7); every other operation answers `unsupported` with `details.mode: "probe"`. A tracker it cannot read is `unavailable`, never a zero `count`. If it detects a live engine holding the volume, it MUST answer `rejected` with `details.reason: "instance_running"`.
+- `identity.mode` is unchanged: it stays `online` or `offline`, and a Probe never serves `identity`.
+
 ## 13. Security and redaction
 
 - Producers own redaction. No reply, Contract Event, manifest or exported file may contain credentials, tokens, private keys or secret configuration values.
 - The exec user MUST NOT be root. The contract requires no published port and no network listener; private IPC MUST be accessible only to the exec user (for example a 0700 directory with a 0600 socket).
 - Offline Read runs with `--network none` and read-only mounts.
+- A Probe (§3.4) runs with the instance's network and environment, including its tracker credentials. Its volumes are mounted read-only and it writes nothing. Its reply is redacted like every other reply. Offline Read stays `--network none`; a consumer never widens it.
+- The consumer passes the Probe's environment values only through the `docker run` process environment (`-e <NAME>` without a value), never in argv.
 - `--saved-at` is stored and echoed; operators pass a location, never a credential.
 - Consumers MUST NOT pass secrets through argv.
 
@@ -609,12 +648,16 @@ Each row is a conformance scenario (§15).
 | `queue list` while an Attempt holds a Claim or Intake is closed | The item held by the Attempt is not counted or listed; closing Intake leaves `count` unchanged. |
 | Tracker unreadable during `queue list` | `unavailable` (exit 8, retryable) with `details.reason`; never a zero `count`. |
 | Tracker read cut short | `complete: false`; `count` is a lower bound and `items` holds what was seen. |
+| Probe of a stopped instance | `queue list` through a Probe answers the same `items` and Queue Count as online before the stop. |
+| Probe of any operation other than `queue list` | `unsupported` with `details.mode: "probe"`, exit 3, nothing executed. |
+| Probe while the container is running | Consumer refuses; producer answers `rejected` / `instance_running` if reached. |
+| Probe of a stopped instance, then its state volume | The state volume is unchanged: the Probe took no lock and wrote nothing. |
 
 ## 15. Conformance
 
 A producer or consumer is compatible when it passes the conformance suite of the tag it pins, whether or not it uses the shared library.
 
-- **Producer suite.** Black-box scenarios run against a producer container, shipped as `python -m agent_operator_contract.producer_suite --harness <harness>`. Each engine supplies a **Conformance Harness** that drives its own fakes (provider, GitHub) and its own container through the control API in §15.1: make an issue eligible, hold an Attempt at a named point, finish an Attempt with a given native outcome, crash the process, stop the container, make the tracker unreadable, and the rest. The suite covers every row of §14, every operation in §6 including `unsupported` for each unadvertised capability, Offline Read, and validates every reply against the JSON Schemas. Each scenario has a stable identifier and reports `PASS`, `FAIL` or `NOT RUN` with a reason; a scenario that needs an unadvertised capability or an `unsupported` harness verb does not run. `--capabilities` selects the capabilities requested at `setup`. `--expect-fail <id>` lists a known failure: it does not fail the run while it fails, and fails the run once it passes. `--require-all` makes a scenario that does not run fail the run.
+- **Producer suite.** Black-box scenarios run against a producer container, shipped as `python -m agent_operator_contract.producer_suite --harness <harness>`. Each engine supplies a **Conformance Harness** that drives its own fakes (provider, GitHub) and its own container through the control API in §15.1: make an issue eligible, hold an Attempt at a named point, finish an Attempt with a given native outcome, crash the process, stop the container, make the tracker unreadable, and the rest. The suite covers every row of §14, every operation in §6 including `unsupported` for each unadvertised capability, Offline Read and the Probe, and validates every reply against the JSON Schemas. Each scenario has a stable identifier and reports `PASS`, `FAIL` or `NOT RUN` with a reason; a scenario that needs an unadvertised capability or an `unsupported` harness verb does not run. `--capabilities` selects the capabilities requested at `setup`. `--expect-fail <id>` lists a known failure: it does not fail the run while it fails, and fails the run once it passes. `--require-all` makes a scenario that does not run fail the run.
 - **Consumer suite.** Recorded fixtures `{argv, exit_code, stdout, stderr}` (see [`fixtures/agentctl/`](../src/agent_operator_contract/fixtures/agentctl/), shipped as package data so consumers load them from the installed package) and a fake `agentctl` that replays them. A consumer passes when it classifies every fixture correctly: success, replay, rejection, `unsupported`, contract mismatch, not found, ambiguous outcome, malformed stdout. The expected classification of each fixture is recorded in the `index.json` next to them.
 - **Coverage gates.** This repository's CI keeps both suites complete: every `error.code` and every exit code of §4 appears in at least one fixture; every `instance.state` has a Status Snapshot fixture; every row of §14 and every operation of §6 maps to a producer scenario; and the producer suite passes against the stub producer in this repository with every capability advertised, `--require-all` and no expected failures.
 - Engines and consumers run both from the same pinned tag in their own CI, without copying fixtures.
@@ -755,7 +798,7 @@ These notes record how each engine's native concepts map onto the contract. Each
 - No coding-agent figure is `not_applicable`.
 - coding-agent reports `turns` from the release that closes lbacik/coding-agent#633; earlier releases report it as `not_applicable`.
 - Attempt Archive: under 1.1 it has no `tool_call`, `tool_result` or `model_output` artifacts; tool calls are inline in `transcript.jsonl`, whose record shape is backend-defined (read at `855dca3`). Its 1.2 producer archives each Tool Invocation from the transcript as a `tool_call` and a `tool_result` artifact with `at`, `call_id`, `tool`, `origin` and `conversation`, so a consumer needs no transcript parsing to show one call.
-- Advertises `stop-after`, `next-issue` and `pool`. Online, a Worker whose Workflow Input is a pull request does not advertise `next-issue`; under Offline Read (§12) `identity` advertises it whatever the Workflow Input. Its Claim Comment, which keeps Claims exclusive across its Workers whatever the Workflow, even on one login, is how it meets the §5.1 `pool` definition. `handoff now`, recovery commands and `errors reset` answer `unsupported`.
+- Advertises `stop-after`, `next-issue` and `pool`. Online, a Worker whose Workflow Input is a pull request does not advertise `next-issue`; under Offline Read (§12.1) `identity` advertises it whatever the Workflow Input. Its Claim Comment, which keeps Claims exclusive across its Workers whatever the Workflow, even on one login, is how it meets the §5.1 `pool` definition. `handoff now`, recovery commands and `errors reset` answer `unsupported`.
 - coding-agent advertises `pool` from the release that closes lbacik/coding-agent#787; earlier releases do not advertise it.
 - Its tracker-visible Claim is the assignee plus the Claim Comment.
 - There is no legacy grammar: without `--contract`, `agentctl` answers `usage`.

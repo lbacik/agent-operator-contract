@@ -10,7 +10,8 @@ them. It is built as a Docker image in CI and never published.
   `command` read, `attempts list` / `attempts show` and the optional
   `queue list` (capability `queue`: the eligible issues of its fake tracker
   that no active or Retained Attempt holds, in its Claim order, lane
-  `select`, without locking or writing anything) plus the core
+  `select`, without locking or writing anything, also through a Probe of
+  the stopped container with `--probe`) plus the core
   mutations `stop` and `resume` (a minimal `stop --after` plan and a one-shot
   `next issue` priority) with
   durable Intake, Claims and Attempts on its state volume. The engine opens a
@@ -21,7 +22,7 @@ them. It is built as a Docker image in CI and never published.
   `status` never waits on it and instead serves the last prepared snapshot
   while the lock is held. Snapshots are bounded to 256 KiB with oldest-first
   truncation (events, then figures, then commands).
-  It speaks the library's contract version (`shared.CONTRACT_VERSION`, 1.2)
+  It speaks the library's contract version (`shared.CONTRACT_VERSION`, 1.3)
   in replies, `identity` and export manifests. It has no telemetry, so its
   budget figures are `unavailable`, with one `main` cell in
   `budget.by_origin` and the 1.1 figures `context_threshold`,
@@ -66,7 +67,13 @@ for every optional operation.
 `setup` writes the instance configuration (Target Repository and Operator
 Capabilities) to `agent-operator-contract.config.json` on the volume: an
 Offline Read runs the image with `docker run` and no environment, so the stub
-reads its configuration from the volume, as a real engine would. The image
+reads its configuration from the volume, as a real engine would. A Probe
+(`--probe`) carries the container's environment instead, and the stub
+requires it: without `CONTRACT_REPOSITORY`, which stands for a real engine's
+tracker credentials, the Probe answers `unavailable` with
+`credentials_missing`. Under `--probe` it serves only `queue list`, from its
+read-only volume and without the lock, and answers `rejected` with
+`instance_running` while the engine lock is held. The image
 creates `/data` owned by `agent`, so the fresh named volume Docker mounts
 there is writable by the exec user.
 

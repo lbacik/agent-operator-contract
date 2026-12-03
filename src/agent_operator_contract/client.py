@@ -12,7 +12,10 @@ any container. Online invocation is exactly spec section 3.1
 (``docker exec --user <exec-user> …``, no TTY, ``agentctl --contract 1 …``
 with ``--contract`` first). Classification decides on ``error.code`` and falls
 back to the exit code only when stdout is not a valid envelope (spec
-section 4).
+section 4). A stopped instance is read through ``docker run`` instead: an
+Offline Read (spec section 3.2) for the read-only part of the contract, and a
+Probe (spec section 3.4) for its ``queue list``, whose environment values
+reach Docker only through the ``docker run`` process environment.
 """
 
 from __future__ import annotations
@@ -27,8 +30,8 @@ import subprocess
 import tarfile
 import threading
 import time
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
 from agent_operator_contract import CONTRACT_MAJOR, documents, shared
@@ -354,6 +357,42 @@ class OfflineTarget:
     exec_user: str
 
 
+PROBE_CLI_ENVIRONMENT = frozenset({"PATH", "HOME"})
+"""Variables the Docker CLI reads itself; a Probe leaves them out (spec section 3.4)."""
+
+PROBE_CLI_ENVIRONMENT_PREFIXES = ("DOCKER_", "LD_", "DYLD_")
+"""Prefixes of further names a Probe leaves out (spec section 3.4).
+
+``DOCKER_*`` selects the daemon, config and TLS material of the CLI, and the
+loader names change the code the CLI process runs. Together with
+:data:`PROBE_CLI_ENVIRONMENT` they keep the host's value in the ``docker run``
+process, and the Probe gets the image's own value of such a variable instead.
+Other names, such as proxy or TLS variables, still reach the CLI process too:
+the exclusions narrow, not close, what the container's environment can change
+about the host's CLI.
+"""
+
+
+@dataclass(frozen=True)
+class ProbeTarget:
+    """Where one Probe runs: everything ``docker inspect`` says about the container.
+
+    Built from a fresh ``docker inspect`` of the stopped container (spec
+    sections 3.4 and 12.2): the image ID, the mounts of an Offline Read, the
+    exec user, the networks, the environment and the command arguments. The
+    environment carries values such as tracker credentials: it is never shown
+    in ``repr`` and reaches Docker only through :func:`probe_environment`.
+    """
+
+    image: str
+    mounts: tuple[VolumeMount, ...]
+    exec_user: str
+    networks: tuple[str, ...]
+    command: tuple[str, ...]
+    environment: tuple[tuple[str, str], ...] = field(repr=False)
+    """``(name, value)`` pairs in ``Config.Env`` order, the last value of a name winning."""
+
+
 class ClientError(Exception):
     """An agentfleet client failure with a ``client.`` code and exit class."""
 
@@ -399,36 +438,33 @@ class DuplicateInstanceError(ClientError):
 
 
 class InstanceStoppedError(ClientError):
-    """An online-only call was addressed to a stopped instance.
+    """A mutation was addressed to a stopped instance.
 
     Mutations are never sent to a stopped instance (spec section 12); the
-    caller should read it offline instead. ``queue list`` is not available
-    offline either (spec section 6.1), so it is refused the same way;
-    ``message`` replaces the default text for such a call.
+    caller should read it offline, or probe its ``queue list``, instead.
     """
 
-    def __init__(self, name: str, message: str | None = None) -> None:
+    def __init__(self, name: str) -> None:
         super().__init__(
             "client.instance_stopped",
-            message
-            if message is not None
-            else f"instance {name!r} is stopped; mutations are never sent to a stopped instance",
+            f"instance {name!r} is stopped; mutations are never sent to a stopped instance",
         )
         self.name = name
 
 
 class InstanceRunningError(ClientError):
-    """An Offline Read was addressed to a running container.
+    """An Offline Read or a Probe was addressed to a running container.
 
-    The consumer must never start an Offline Read while the container runs
-    (spec section 12); a live engine owns the volume.
+    The consumer must never start either while the container runs or may
+    run (spec section 12); a live engine owns the volume. ``what`` names the
+    refused read in the message.
     """
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, what: str = "an Offline Read") -> None:
         super().__init__(
             "client.instance_running",
             f"container for instance {name!r} is still running; "
-            "refusing an Offline Read of a running container",
+            f"refusing {what} of a running container",
         )
         self.name = name
 
@@ -491,6 +527,7 @@ def _run_docker(
     args: list[str],
     timeout: float,
     context: str | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     try:
         return subprocess.run(
@@ -499,6 +536,7 @@ def _run_docker(
             capture_output=True,
             timeout=timeout,
             check=False,
+            env=env,
         )
     except FileNotFoundError as exc:
         raise DockerUnavailableError(f"cannot run {docker!r}: {exc.strerror or exc}") from exc
@@ -683,6 +721,33 @@ def _mounts_of(entry: dict[str, Any]) -> tuple[VolumeMount, ...]:
     return tuple(mounts)
 
 
+def _inspect_entry(
+    docker: str, instance: Instance, timeout: float, context: str | None
+) -> dict[str, Any]:
+    """Return a fresh ``docker inspect`` entry of the instance's container."""
+    completed = _run_docker(docker, ["inspect", instance.container_id], timeout, context=context)
+    if completed.returncode != 0:
+        raise DockerUnavailableError(
+            f"docker inspect exited {completed.returncode}: "
+            f"{completed.stderr.decode('utf-8', 'replace').strip()}"
+        )
+    try:
+        entries = json.loads(completed.stdout.decode("utf-8", "replace"))
+    except ValueError as exc:
+        raise DockerUnavailableError(f"docker inspect output is not JSON: {exc}") from exc
+    if not isinstance(entries, list) or not entries or not isinstance(entries[0], dict):
+        raise DockerUnavailableError("docker inspect output is not an array")
+    entry: dict[str, Any] = entries[0]
+    return entry
+
+
+def _image_of(entry: dict[str, Any], name: str) -> str:
+    image = entry.get("Image")
+    if not isinstance(image, str) or not image:
+        raise DockerUnavailableError(f"docker inspect has no image for instance {name!r}")
+    return image
+
+
 def inspect_offline_target(
     docker: str,
     instance: Instance,
@@ -697,25 +762,14 @@ def inspect_offline_target(
     returned target carries the image ID, every volume and bind mount and
     the exec user for the ``docker run`` argv.
     """
-    completed = _run_docker(docker, ["inspect", instance.container_id], timeout, context=context)
-    if completed.returncode != 0:
-        raise DockerUnavailableError(
-            f"docker inspect exited {completed.returncode}: "
-            f"{completed.stderr.decode('utf-8', 'replace').strip()}"
-        )
-    try:
-        entries = json.loads(completed.stdout.decode("utf-8", "replace"))
-    except ValueError as exc:
-        raise DockerUnavailableError(f"docker inspect output is not JSON: {exc}") from exc
-    if not isinstance(entries, list) or not entries or not isinstance(entries[0], dict):
-        raise DockerUnavailableError("docker inspect output is not an array")
-    entry = entries[0]
+    entry = _inspect_entry(docker, instance, timeout, context)
     if _entry_is_running(entry):
         raise InstanceRunningError(instance.name)
-    image = entry.get("Image")
-    if not isinstance(image, str) or not image:
-        raise DockerUnavailableError(f"docker inspect has no image for instance {instance.name!r}")
-    return OfflineTarget(image=image, mounts=_mounts_of(entry), exec_user=instance.exec_user)
+    return OfflineTarget(
+        image=_image_of(entry, instance.name),
+        mounts=_mounts_of(entry),
+        exec_user=instance.exec_user,
+    )
 
 
 def offline_docker_argv(target: OfflineTarget, agentctl_argv: Sequence[str]) -> list[str]:
@@ -768,9 +822,179 @@ def invoke_offline(
     )
 
 
+def _networks_of(entry: dict[str, Any]) -> tuple[str, ...]:
+    """Every network the container is attached to (spec section 3.4).
+
+    ``NetworkSettings.Networks`` names them; a container without that map
+    (for example ``--network container:<id>``) falls back to its
+    ``HostConfig.NetworkMode``. With neither, Docker's default applies.
+    """
+    settings = entry.get("NetworkSettings")
+    networks = settings.get("Networks") if isinstance(settings, dict) else None
+    if isinstance(networks, dict):
+        names = tuple(name for name in networks if isinstance(name, str) and name)
+        if names:
+            return names
+    host_config = entry.get("HostConfig")
+    mode = host_config.get("NetworkMode") if isinstance(host_config, dict) else None
+    if isinstance(mode, str) and mode and mode != "default":
+        return (mode,)
+    return ()
+
+
+def _environment_of(entry: dict[str, Any]) -> tuple[tuple[str, str], ...]:
+    """The container's ``Config.Env`` as ``(name, value)`` pairs for a Probe.
+
+    A repeated name keeps its first position and its last value, as Docker
+    does. An entry without ``=`` carries no value and is skipped, and so is
+    every name in :data:`PROBE_CLI_ENVIRONMENT` or with a prefix in
+    :data:`PROBE_CLI_ENVIRONMENT_PREFIXES`, which keeps the host's value in
+    the ``docker run`` process.
+    """
+    config = entry.get("Config")
+    raw = config.get("Env") if isinstance(config, dict) else None
+    if not isinstance(raw, list):
+        return ()
+    values: dict[str, str] = {}
+    for item in raw:
+        if not isinstance(item, str) or "=" not in item or "\0" in item:
+            continue
+        name, value = item.split("=", 1)
+        if (
+            not name
+            or name in PROBE_CLI_ENVIRONMENT
+            or name.startswith(PROBE_CLI_ENVIRONMENT_PREFIXES)
+        ):
+            continue
+        values[name] = value
+    return tuple(values.items())
+
+
+def _command_of(entry: dict[str, Any]) -> tuple[str, ...]:
+    """The container's command arguments (``Config.Cmd``), empty when unset."""
+    config = entry.get("Config")
+    raw = config.get("Cmd") if isinstance(config, dict) else None
+    if not isinstance(raw, list):
+        return ()
+    return tuple(item for item in raw if isinstance(item, str))
+
+
+def probe_target_from_inspect(
+    entry: dict[str, Any], *, name: str, exec_user: str, allow_running: bool = False
+) -> ProbeTarget:
+    """Build a Probe target from one ``docker inspect`` entry (spec section 3.4).
+
+    The entry must show a stopped container: a running, paused or unreadable
+    state refuses with :class:`InstanceRunningError` (spec section 12.2).
+    ``allow_running`` skips that check only for the producer suite, which
+    probes a running container on purpose to see the producer refuse.
+    """
+    if not allow_running and _entry_is_running(entry):
+        raise InstanceRunningError(name, "a Probe")
+    return ProbeTarget(
+        image=_image_of(entry, name),
+        mounts=_mounts_of(entry),
+        exec_user=exec_user,
+        networks=_networks_of(entry),
+        command=_command_of(entry),
+        environment=_environment_of(entry),
+    )
+
+
+def inspect_probe_target(
+    docker: str,
+    instance: Instance,
+    timeout: float = DEFAULT_TIMEOUT,
+    *,
+    context: str | None = None,
+) -> ProbeTarget:
+    """Build the Probe target from a fresh ``docker inspect``, right before the Probe.
+
+    Like :func:`inspect_offline_target`, a container that runs, or whose
+    state cannot be read, refuses with :class:`InstanceRunningError` and
+    nothing is started.
+    """
+    entry = _inspect_entry(docker, instance, timeout, context)
+    return probe_target_from_inspect(entry, name=instance.name, exec_user=instance.exec_user)
+
+
+def probe_docker_argv(target: ProbeTarget, agentctl_argv: Sequence[str]) -> list[str]:
+    """Build the ``docker run`` argv for one Probe (spec section 3.4).
+
+    The stopped container's image runs removed (``--rm``) as the exec user,
+    on every network of the container, with ``-e <NAME>`` (never a value)
+    for each variable of its environment, the Offline Read mounts read-only,
+    and ``agentctl --contract <major> --probe <agentctl_argv> --`` followed
+    by the container's command arguments. No TTY, no stdin.
+    """
+    argv = ["run", "--rm", "--user", target.exec_user]
+    for network in target.networks:
+        argv += ["--network", network]
+    for name, _ in target.environment:
+        argv += ["-e", name]
+    for mount in target.mounts:
+        argv += [
+            "--mount",
+            f"type={mount.kind},src={mount.source},dst={mount.destination},readonly",
+        ]
+    argv += [
+        "--entrypoint",
+        AGENTCTL_PATH,
+        target.image,
+        "--contract",
+        str(CONTRACT_MAJOR),
+        "--probe",
+        *agentctl_argv,
+        "--",
+        *target.command,
+    ]
+    return argv
+
+
+def probe_environment(target: ProbeTarget, base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return the ``docker run`` process environment for one Probe (spec section 13).
+
+    ``base`` (default: this process's environment) plus every variable of
+    the container's environment, which ``-e <NAME>`` hands to the Probe.
+    """
+    env = dict(os.environ if base is None else base)
+    env.update(target.environment)
+    return env
+
+
+def invoke_probe(
+    docker: str,
+    target: ProbeTarget,
+    agentctl_argv: list[str],
+    timeout: float = QUEUE_LIST_TIMEOUT,
+    *,
+    context: str | None = None,
+) -> ExecResult:
+    """Run one Probe exactly as spec section 3.4; ``timeout`` bounds the whole call.
+
+    The reply is interpreted with :func:`interpret` like any other read.
+    """
+    completed = _run_docker(
+        docker,
+        probe_docker_argv(target, agentctl_argv),
+        timeout,
+        context=context,
+        env=probe_environment(target),
+    )
+    return ExecResult(
+        exit_code=completed.returncode,
+        stdout=completed.stdout,
+        stderr=completed.stderr,
+    )
+
+
 @dataclass(frozen=True)
 class ExecResult:
-    """The raw outcome of one ``docker exec`` online invocation."""
+    """The raw outcome of one Docker invocation.
+
+    That is ``docker exec`` online, or the ``docker run`` of an Offline Read
+    or a Probe.
+    """
 
     exit_code: int
     stdout: bytes

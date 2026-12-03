@@ -192,6 +192,127 @@ def test_queue_list_follows_the_read_check_order(argv: list[str], code: str) -> 
     assert _failure(argv, capabilities=frozenset({"queue"})).code == code
 
 
+PROBE = ["--contract", "1", "--probe"]
+
+
+@pytest.mark.parametrize(
+    ("argv", "capabilities", "code"),
+    [
+        # Grammar first: --probe with --offline, and -- without --probe.
+        ([*PROBE, "--offline", "queue", "list"], {"queue"}, "usage"),
+        (["--contract", "1", "--offline", "--probe", "queue", "list"], {"queue"}, "usage"),
+        ([*PROBE, "--probe", "queue", "list"], {"queue"}, "usage"),
+        (["--contract", "1", "queue", "list", "--", "worker"], {"queue"}, "usage"),
+        (["--contract", "1", "--offline", "identity", "--"], {"queue"}, "usage"),
+        (["--contract", "1", "identity", "--"], set(), "usage"),
+        ([*PROBE, "queue", "list", "--limit", "--", "worker"], {"queue"}, "usage"),
+        ([*PROBE, "--", "worker"], {"queue"}, "usage"),
+        ([*PROBE, "queue", "--", "list"], {"queue"}, "usage"),
+        ([*PROBE, "queue", "list", "--limit", "0", "--offline"], {"queue"}, "usage"),
+        # Then the mode: only queue list is served under --probe.
+        ([*PROBE, "identity", "--", "worker"], {"queue"}, "unsupported"),
+        ([*PROBE, "status"], set(), "unsupported"),
+        ([*PROBE, "attempts", "list", "--limit", "0"], {"queue"}, "unsupported"),
+        ([*PROBE, "stop", *VALID_MUTATION_TAIL], {"queue"}, "unsupported"),
+        # Then the capability, then the --limit value.
+        ([*PROBE, "queue", "list", "--limit", "0", "--", "worker"], set(), "unsupported"),
+        ([*PROBE, "queue", "list", "--limit", "0", "--", "worker"], {"queue"}, "invalid_argument"),
+        ([*PROBE, "queue", "list", "--limit", "101"], {"queue"}, "invalid_argument"),
+    ],
+)
+def test_probe_follows_its_check_order(argv: list[str], capabilities: set[str], code: str) -> None:
+    """``--contract`` -> grammar -> mode -> capability -> ``--limit`` (spec 4.1)."""
+    assert _failure(argv, capabilities=frozenset(capabilities)).code == code
+
+
+def test_probe_of_another_operation_names_the_mode() -> None:
+    failure = _failure(
+        [*PROBE, "stop", *VALID_MUTATION_TAIL, "--", "worker"], capabilities=frozenset({"queue"})
+    )
+
+    assert failure.code == "unsupported"
+    assert failure.details == {"mode": "probe"}
+    assert failure.request_id == "req-ABC123"
+
+
+def test_probe_without_the_capability_names_the_capability() -> None:
+    failure = _failure([*PROBE, "queue", "list"], capabilities=FULL_CAPABILITIES)
+
+    assert failure.code == "unsupported"
+    assert failure.details == {"capability": "queue"}
+
+
+@pytest.mark.parametrize(
+    ("argv", "arguments", "producer_arguments"),
+    [
+        ([*PROBE, "queue", "list"], {}, ()),
+        ([*PROBE, "queue", "list", "--"], {}, ()),
+        (
+            [*PROBE, "queue", "list", "--limit", "5", "--", "worker", "--repo", "a/b"],
+            {"limit": "5"},
+            ("worker", "--repo", "a/b"),
+        ),
+        # Everything after the first -- is the producer's, unvalidated.
+        (
+            [*PROBE, "queue", "list", "--", "--offline", "--", "--probe", "--limit", "0"],
+            {},
+            ("--offline", "--", "--probe", "--limit", "0"),
+        ),
+    ],
+)
+def test_probe_parses_queue_list_and_the_producer_arguments(
+    argv: list[str], arguments: dict[str, str], producer_arguments: tuple[str, ...]
+) -> None:
+    parsed = shared.parse_argv(argv, capabilities={"queue"})
+
+    assert isinstance(parsed, shared.ParsedCall)
+    assert parsed.operation == "queue-list"
+    assert parsed.probe is True
+    assert parsed.offline is False
+    assert parsed.arguments == arguments
+    assert parsed.producer_arguments == producer_arguments
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--contract", "1", "attempts", "export", "a-1", "--path", "--"],
+        [
+            "--contract",
+            "1",
+            "recovery",
+            "release",
+            "a-1",
+            "--saved-at",
+            "--",
+            *VALID_MUTATION_TAIL,
+        ],
+    ],
+)
+def test_a_value_of_double_dash_keeps_its_meaning_without_probe(argv: list[str]) -> None:
+    """``--`` is no separator without ``--probe``: a 1.2 value stays valid (spec 5)."""
+    parsed = _success(argv)
+
+    assert parsed.producer_arguments == ()
+
+
+def test_probe_reads_a_limit_value_of_double_dash_as_the_value() -> None:
+    failure = _failure(
+        [*PROBE, "queue", "list", "--limit", "--", "--", "worker"],
+        capabilities=frozenset({"queue"}),
+    )
+
+    assert failure.code == "invalid_argument"
+
+
+def test_calls_without_probe_carry_no_producer_arguments() -> None:
+    parsed = shared.parse_argv(["--contract", "1", "queue", "list"], capabilities={"queue"})
+
+    assert isinstance(parsed, shared.ParsedCall)
+    assert parsed.probe is False
+    assert parsed.producer_arguments == ()
+
+
 def test_queue_list_offline_names_the_mode() -> None:
     failure = _failure(
         ["--contract", "1", "--offline", "queue", "list"], capabilities=frozenset({"queue"})

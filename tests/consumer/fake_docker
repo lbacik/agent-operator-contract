@@ -14,14 +14,19 @@ Fleet description (JSON file, `FAKE_DOCKER_FLEET`):
                      "state": "running", "oneoff": false,
                      "image": "sha256:abc",
                      "volumes": [{"name": "stub-data", "path": "/data"}],
-                     "binds": [{"source": "/host/cfg", "path": "/cfg"}]}]}
+                     "binds": [{"source": "/host/cfg", "path": "/cfg"}],
+                     "networks": ["tracker-net"],
+                     "env": ["NAME=value"],
+                     "cmd": ["agent", "worker"]}]}
 
 `oneoff: true` sets the Compose one-off label
 `com.docker.compose.oneoff=True`, which the consumer must ignore. `image` is
 the image ID reported by `inspect`; `volumes` and `binds` are the durable
 mounts reported as `Mounts` entries so Offline Read (`docker run` of the
 stopped container's image with every mount re-mounted read-only) can be
-staged. A stopped container is read through `run`, never `exec`.
+staged. A stopped container is read through `run`, never `exec`. `networks`,
+`env` and `cmd` are reported as `NetworkSettings.Networks`, `Config.Env` and
+`Config.Cmd`, so a Probe (spec section 3.4) can be staged too.
 
 Fixtures (`FAKE_DOCKER_FIXTURES`, default: the checkout's
 `src/agent_operator_contract/fixtures/agentctl/`): files shaped
@@ -46,15 +51,22 @@ the consumer timeout is staged the same way; `FAKE_DOCKER_DELAY` adds the
 same sleep to every `exec`/`run` reply.
 
 Recording (`FAKE_DOCKER_LOG`): every docker invocation appends one JSON line
-`{"argv": [...]}` (args after the `docker` name itself).
+`{"argv": [...]}` (args after the `docker` name itself). An invocation that
+passes `-e NAME` also records `"env": {"NAME": "<value>"}`, the value read from
+the fake's own process environment, so a test can assert that a value reached
+Docker without appearing in argv.
 
 Supported commands: `ps` (one container ID per line), `inspect <id>...`
 (docker-inspect-shaped JSON array), `exec --user <user> <id>
 /usr/local/bin/agentctl <agentctl-argv...>`, and Offline Read `run --rm
 --network none --user <user> --mount <spec,readonly> ...
 --entrypoint /usr/local/bin/agentctl <image> --contract 1 --offline ...`
-(matched to its container by image; every mount must carry `readonly`).
-Anything else exits 125.
+(matched to its container by image; every mount must carry `readonly`), and
+a Probe `run --rm --user <user> --network <name>... -e <NAME>... --mount
+<spec,readonly>... --entrypoint /usr/local/bin/agentctl <image> --contract 1
+--probe ...` (every network of the container exactly; every `-e` names a
+variable without a value, set in the fake's own environment). Anything else
+exits 125.
 
 A leading global `--context <name>` before the subcommand is accepted and
 ignored (the consumer selects the daemon this way): `[--context <name>]
@@ -104,13 +116,26 @@ def _log_path() -> Path | None:
     return None
 
 
+def _env_names(argv: list[str]) -> list[str]:
+    """Return the names passed as ``-e NAME`` (or ``--env NAME``), in order."""
+    return [
+        argv[index + 1]
+        for index, arg in enumerate(argv[:-1])
+        if arg in ("-e", "--env")
+    ]
+
+
 def _record(argv: list[str]) -> None:
     log = _log_path()
     if log is None:
         return
+    entry: dict[str, object] = {"argv": argv}
+    names = _env_names(argv)
+    if names:
+        entry["env"] = {name: os.environ.get(name) for name in names if "=" not in name}
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps({"argv": argv}) + "\n")
+        handle.write(json.dumps(entry) + "\n")
 
 
 def _load_fleet() -> dict[str, dict[str, object]]:
@@ -170,12 +195,25 @@ def _inspect_entry(container_id: str, desc: dict[str, object]) -> dict[str, obje
             path = bind.get("path")
             if isinstance(source, str) and source and isinstance(path, str) and path:
                 mounts.append({"Type": "bind", "Source": source, "Destination": path})
+    networks = desc.get("networks")
+    names = [n for n in networks if isinstance(n, str)] if isinstance(networks, list) else []
+    env = desc.get("env")
+    cmd = desc.get("cmd")
     return {
         "Id": container_id,
         "Image": str(desc.get("image", "example-image")),
-        "Config": {"Labels": labels},
+        "Config": {
+            "Labels": labels,
+            "Env": [e for e in env if isinstance(e, str)] if isinstance(env, list) else None,
+            "Cmd": [c for c in cmd if isinstance(c, str)] if isinstance(cmd, list) else None,
+        },
+        "NetworkSettings": {"Networks": {name: {} for name in names}},
         "Mounts": mounts,
-        "State": {"Status": state, "Running": state == "running"},
+        "State": {
+            "Status": state,
+            "Running": state in ("running", "paused"),
+            "Paused": state == "paused",
+        },
     }
 
 
@@ -389,22 +427,34 @@ def _cmd_exec(
     return _replay_fixture(agentctl_argv)
 
 
+def _flag_values(args: list[str], flag: str) -> list[str]:
+    """Return every value given to ``flag`` before the entrypoint, in order."""
+    end = args.index("--entrypoint") if "--entrypoint" in args else len(args)
+    return [args[index + 1] for index in range(end - 1) if args[index] == flag]
+
+
 def _cmd_run(
     fleet: dict[str, dict[str, object]], args: list[str]
 ) -> int:
-    """Serve one Offline Read ``run``: match the image, check it is read-only."""
+    """Serve one Offline Read or Probe ``run``: match the image, check the mounts."""
     if "--rm" not in args:
         sys.stderr.write("fake_docker: run expects --rm\n")
         return 125
-    try:
-        network_index = args.index("--network")
-        network = args[network_index + 1]
-    except (ValueError, IndexError):
-        sys.stderr.write("fake_docker: run expects --network <name>\n")
+    networks = _flag_values(args, "--network")
+    probe = "--probe" in args
+    if not probe and networks != ["none"]:
+        sys.stderr.write(f"fake_docker: run expects --network none, got {networks!r}\n")
         return 125
-    if network != "none":
-        sys.stderr.write(f"fake_docker: run expects --network none, got {network!r}\n")
-        return 125
+    for name in _flag_values(args, "-e") + _flag_values(args, "--env"):
+        if not probe:
+            sys.stderr.write("fake_docker: an Offline Read passes no environment\n")
+            return 125
+        if "=" in name:
+            sys.stderr.write(f"fake_docker: environment value in argv: {name!r}\n")
+            return 125
+        if name not in os.environ:
+            sys.stderr.write(f"fake_docker: -e {name} is not set in docker's environment\n")
+            return 125
     try:
         user_index = args.index("--user")
         exec_user = args[user_index + 1]
@@ -451,6 +501,12 @@ def _cmd_run(
     if exec_user != str(desc.get("exec_user", "")):
         sys.stderr.write(f"fake_docker: wrong exec user {exec_user!r} for {image!r}\n")
         return 125
+    if probe:
+        wanted = desc.get("networks")
+        expected = sorted(n for n in wanted if isinstance(n, str)) if isinstance(wanted, list) else []
+        if sorted(networks) != expected:
+            sys.stderr.write(f"fake_docker: probe networks {networks!r}, expected {expected!r}\n")
+            return 125
     return _replay_fixture(agentctl_argv)
 
 

@@ -2784,3 +2784,128 @@ def test_harness_set_tracker_validates_params(tmp_path: Path, params: dict[str, 
     assert documents.validate_harness_reply(doc) == []
     assert doc["error"]["code"] == "usage"
     assert doc["harness"] == documents.HARNESS_VERSION
+
+
+PROBE_ARGV = ["--contract", "1", "--probe", "queue", "list"]
+
+
+def _volume_tree(volume: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(volume)): path.read_bytes() if path.is_file() else b"<dir>"
+        for path in sorted(volume.rglob("*"))
+    }
+
+
+def test_stub_probe_serves_the_same_queue_as_online_and_writes_nothing(tmp_path: Path) -> None:
+    env = _queue_env(tmp_path)
+    for issue in (61, 62, 63):
+        _set_issue(env, issue, True)
+    claimed = _status(env)["current_attempt"]
+    assert isinstance(claimed, dict)
+    _, online = _queue_list(env, "--limit", "1")
+    _patch_state(env, "doc['engine_alive'] = False")
+    # Prime one probe: checking the engine lock may create the lock file.
+    assert _run_agentctl([*PROBE_ARGV, "--", "sleep", "infinity"], env).returncode == 0
+    before = _volume_tree(tmp_path / "volume")
+
+    probed = _run_agentctl([*PROBE_ARGV, "--limit", "1", "--", "sleep", "infinity"], env)
+
+    assert probed.returncode == 0, probed.stdout
+    doc = json.loads(probed.stdout)
+    assert documents.validate_envelope(doc) == []
+    assert documents.validate_queue_list(doc["result"]) == []
+    assert doc["result"]["items"] == online["result"]["items"]
+    assert (
+        doc["result"]["count"]
+        == online["result"]["count"]
+        == {
+            "value": 2,
+            "unit": "count",
+            "basis": "measured",
+        }
+    )
+    assert _volume_tree(tmp_path / "volume") == before
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        ["identity"],
+        ["status"],
+        ["command", "req-000000000001"],
+        ["attempts", "list"],
+        ["stop", "--request-id", "req-000000000070", "--expect-repo", "example-owner/example-repo"],
+    ],
+)
+def test_stub_probe_answers_only_queue_list(tmp_path: Path, operation: list[str]) -> None:
+    env = _queue_env(tmp_path)
+
+    refused = _run_agentctl(["--contract", "1", "--probe", *operation, "--", "x"], env)
+
+    assert refused.returncode == 3
+    doc = json.loads(refused.stdout)
+    assert doc["error"]["code"] == "unsupported"
+    assert doc["error"]["details"] == {"mode": "probe"}
+    assert not _state_file(env).exists()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--contract", "1", "--probe", "--offline", "queue", "list"],
+        ["--contract", "1", "--offline", "queue", "list", "--", "x"],
+        ["--contract", "1", "queue", "list", "--", "x"],
+    ],
+)
+def test_stub_probe_grammar_is_usage(tmp_path: Path, argv: list[str]) -> None:
+    refused = _run_agentctl(argv, _queue_env(tmp_path))
+
+    assert refused.returncode == 2
+    assert json.loads(refused.stdout)["error"]["code"] == "usage"
+
+
+def test_stub_probe_refused_while_engine_holds_the_lock(tmp_path: Path) -> None:
+    fcntl = pytest.importorskip("fcntl")
+    env = _queue_env(tmp_path)
+    _set_issue(env, 64, True)
+    lock_path = tmp_path / "volume" / "agent-operator-contract.lock"
+    with open(lock_path, "a", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            refused = _run_agentctl(PROBE_ARGV, env)
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    assert refused.returncode == 1
+    doc = json.loads(refused.stdout)
+    assert doc["error"]["code"] == "rejected"
+    assert doc["error"]["details"] == {"reason": "instance_running"}
+
+
+def test_stub_probe_needs_the_containers_environment(tmp_path: Path) -> None:
+    """Without the instance's environment the fake tracker cannot be read."""
+    env = _queue_env(tmp_path)
+    _set_issue(env, 65, True)
+    env.pop("CONTRACT_REPOSITORY")
+
+    refused = _run_agentctl(PROBE_ARGV, env)
+
+    assert refused.returncode == 8
+    doc = json.loads(refused.stdout)
+    assert doc["error"]["code"] == "unavailable"
+    assert doc["error"]["details"] == {"reason": "credentials_missing"}
+
+
+def test_stub_probe_follows_the_fake_tracker_and_the_capability(tmp_path: Path) -> None:
+    env = _queue_env(tmp_path)
+    _set_issue(env, 66, True)
+    _patch_state(env, "doc['tracker'] = {'state': 'unavailable', 'reason': 'rate_limited'}")
+
+    unreadable = _run_agentctl(PROBE_ARGV, env)
+    assert unreadable.returncode == 8
+    assert json.loads(unreadable.stdout)["error"]["details"] == {"reason": "rate_limited"}
+
+    env["CONTRACT_CAPABILITIES"] = "stop-after"
+    unadvertised = _run_agentctl(PROBE_ARGV, env)
+    assert unadvertised.returncode == 3
+    assert json.loads(unadvertised.stdout)["error"]["details"] == {"capability": "queue"}

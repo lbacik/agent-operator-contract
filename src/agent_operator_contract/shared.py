@@ -3,7 +3,9 @@
 One definition of the contract argv grammar (spec section 6) that a producer
 uses to parse argv and get the first failure in the section 4.1 check order
 (``contract_mismatch`` -> ``usage`` -> ``unsupported`` -> ``invalid_argument``;
-a mutation or ``queue list`` with ``--offline`` is ``unsupported``);
+a mutation or ``queue list`` with ``--offline`` is ``unsupported``, and so is
+every operation but ``queue list`` under ``--probe``, whose ``--`` separator
+hands the rest of argv to the producer unvalidated);
 envelope rendering (one JSON document plus a newline, compact, sorted keys);
 the ``error.code`` to exit code mapping, so a producer cannot pair a code with
 the wrong exit; and a case-insensitive ``--expect-repo`` comparison helper.
@@ -24,7 +26,7 @@ from typing import Any
 
 from agent_operator_contract import CONTRACT_MAJOR, documents
 
-CONTRACT_MINOR = 2
+CONTRACT_MINOR = 3
 """The contract minor this library speaks (spec section 5)."""
 
 CONTRACT_VERSION = f"{CONTRACT_MAJOR}.{CONTRACT_MINOR}"
@@ -61,6 +63,12 @@ MUTATIONS: frozenset[str] = frozenset(
 ONLINE_ONLY_READS: frozenset[str] = frozenset({"queue-list"})
 """Reads that answer ``unsupported`` with ``--offline`` (spec section 6.1)."""
 
+PROBE_OPERATIONS: frozenset[str] = frozenset({"queue-list"})
+"""The only operations a Probe serves; every other answers ``unsupported`` (since 1.3)."""
+
+SEPARATOR = "--"
+"""Ends the contract argv under ``--probe``: what follows belongs to the producer."""
+
 _REQUEST_ID_PATTERN = re.compile(documents.REQUEST_ID_PATTERN)
 _REPOSITORY_PATTERN = re.compile(documents.REPOSITORY_PATTERN)
 
@@ -68,6 +76,7 @@ _KNOWN_FLAGS = frozenset(
     {
         "--contract",
         "--offline",
+        "--probe",
         "--request-id",
         "--expect-repo",
         "--after",
@@ -90,6 +99,13 @@ class ParsedCall:
     arguments: dict[str, Any]
     capability: str | None
     """The required optional capability, or None for the mandatory core."""
+
+    probe: bool = False
+    """The call came with ``--probe`` (spec section 3.4, since 1.3)."""
+
+    producer_arguments: tuple[str, ...] = ()
+    """Everything after ``--`` under ``--probe``: the stopped container's command
+    arguments, passed through to the producer and never validated by the contract."""
 
 
 @dataclass(frozen=True)
@@ -186,15 +202,23 @@ def parse_argv(
             {"supported": list(SUPPORTED_MAJORS)},
         )
     tokens = list(argv[2:])
-    offline = False
-    if tokens[:1] == ["--offline"]:
-        offline = True
+    offline = tokens[:1] == ["--offline"]
+    probe = tokens[:1] == ["--probe"]
+    if offline or probe:
         tokens = tokens[1:]
     try:
+        tokens, producer_arguments = _split_contract_argv(tokens, probe=probe)
         operation, arguments, request_id, expect_repo = _parse_tokens(tokens)
     except _Usage as exc:
         return ArgvFailure("usage", str(exc), {}, _echo_request_id(tokens))
     capability = required_capability(operation, arguments)
+    if probe and operation not in PROBE_OPERATIONS:
+        return ArgvFailure(
+            "unsupported",
+            f"operation {operation!r} is not available in a probe",
+            {"mode": "probe"},
+            _valid_or_none(request_id),
+        )
     if offline and (operation in MUTATIONS or operation in ONLINE_ONLY_READS):
         return ArgvFailure(
             "unsupported",
@@ -212,7 +236,43 @@ def parse_argv(
     invalid = _validate_values(operation, arguments, request_id, expect_repo)
     if invalid is not None:
         return invalid
-    return ParsedCall(operation, offline, request_id, expect_repo, arguments, capability)
+    return ParsedCall(
+        operation,
+        offline,
+        request_id,
+        expect_repo,
+        arguments,
+        capability,
+        probe=probe,
+        producer_arguments=producer_arguments,
+    )
+
+
+_VALUE_FLAGS = _KNOWN_FLAGS - {"--contract", "--offline", "--probe"}
+"""Flags that take the next token as their value, even when it is ``--``."""
+
+
+def _split_contract_argv(tokens: list[str], *, probe: bool) -> tuple[list[str], tuple[str, ...]]:
+    """Check the mode flags and split off the producer's arguments under ``--probe``.
+
+    ``--offline`` and ``--probe`` exclude each other and are given once
+    (spec section 3.4); a second one raises :class:`_Usage`. Under
+    ``--probe`` the first ``--`` that stands where an option would ends the
+    contract tokens; ``--`` as a flag's value stays that value. Without
+    ``--probe`` nothing is split: ``--`` is then a token like any other, so
+    the operation's own grammar answers ``usage`` for it, while a value of
+    ``--`` keeps its 1.2 meaning.
+    """
+    if tokens[:1] in (["--offline"], ["--probe"]):
+        raise _Usage("--offline and --probe exclude each other and are given once")
+    if not probe:
+        return tokens, ()
+    index = 0
+    while index < len(tokens):
+        if tokens[index] == SEPARATOR:
+            return tokens[:index], tuple(tokens[index + 1 :])
+        index += 2 if tokens[index] in _VALUE_FLAGS else 1
+    return tokens, ()
 
 
 def _echo_request_id(tokens: list[str]) -> str | None:

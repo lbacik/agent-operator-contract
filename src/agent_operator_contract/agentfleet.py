@@ -5,9 +5,12 @@ Instances through the operator contract. ``ls`` lists the Fleet from discovery
 labels and container state alone (no ``exec``) and flags duplicate instance
 names rather than hiding them. ``identity``, ``status``, ``command`` and
 ``queue`` relay the producer reply: human output by default, ``--json`` prints
-the producer's envelope verbatim. ``queue`` reads a running instance only: like
-a mutation it is preceded by an ``identity`` read and refused before anything
-is sent when the instance does not advertise the ``queue`` capability.
+the producer's envelope verbatim. ``queue`` is preceded by an ``identity``
+read like a mutation and refused before ``queue list`` is sent when the
+instance does not advertise the ``queue`` capability; a stopped instance's
+``identity`` comes from an Offline Read and its ``queue list`` from a Probe
+(``docker run`` with the container's networks, environment and command
+arguments, spec section 3.4).
 ``stop``, ``resume``, ``stop-after``, ``next-issue``, ``handoff``,
 ``recovery-retry``, ``recovery-release`` and ``errors-reset`` submit
 mutations: the request ID is
@@ -1102,13 +1105,15 @@ def _run_queue(
     timeout_override: float | None = None,
     max_attempts: int = client.DEFAULT_MAX_ATTEMPTS,
 ) -> int:
-    """Relay ``queue list`` from a running instance (spec sections 6.1 and 7.7).
+    """Relay ``queue list`` (spec sections 6.1, 7.7 and 12.2).
 
-    The instance must be running: ``queue list`` is not available offline, so
-    a stopped instance is refused with ``client.instance_stopped`` before any
-    Docker call reaches it. An ``identity`` read precedes the read, and an
-    instance that does not advertise ``queue`` is refused with
-    ``client.unsupported_capability`` before ``queue list`` is sent.
+    The mode follows the container state, as for every read. A running
+    instance gets ``identity`` and then ``queue list`` through ``docker
+    exec``. A stopped one gets ``identity`` through an Offline Read and then
+    ``queue list`` through a Probe, built from a fresh ``docker inspect``
+    right before it runs. Either way an instance that does not advertise
+    ``queue`` is refused with ``client.unsupported_capability`` before
+    ``queue list`` is sent, so a stopped one is never probed.
     """
     operation = "queue list"
     try:
@@ -1127,24 +1132,16 @@ def _run_queue(
         return _print_client_error(exc, use_json, {"instance": name})
     except client.DuplicateInstanceError as exc:
         return _print_client_error(exc, use_json, {"instance": name})
-    if instance.state != "running":
-        stopped = client.InstanceStoppedError(
-            name,
-            f"instance {name!r} is stopped; queue list reads a running instance only",
-        )
-        return _print_client_error(stopped, use_json, {"instance": name})
     notify = _on_transport_retry(operation)
     try:
-        identity_result = client.run_with_retry(
-            lambda: client.invoke(
-                docker,
-                instance,
-                ["identity"],
-                timeout=timeout_override if timeout_override is not None else client.READ_TIMEOUT,
-                context=context,
-            ),
+        identity_result = _run_read(
+            docker,
+            instance,
+            ["identity"],
+            timeout=timeout_override if timeout_override is not None else client.READ_TIMEOUT,
             max_attempts=max_attempts,
-            on_retry=notify,
+            operation=operation,
+            context=context,
         )
         identity_envelope = client.interpret(identity_result)
     except client.ClientError as exc:
@@ -1164,11 +1161,26 @@ def _run_queue(
         argv += ["--limit", limit]
     timeout = timeout_override if timeout_override is not None else client.QUEUE_LIST_TIMEOUT
     try:
-        result = client.run_with_retry(
-            lambda: client.invoke(docker, instance, argv, timeout=timeout, context=context),
-            max_attempts=max_attempts,
-            on_retry=notify,
-        )
+        if instance.state == "running":
+            result = client.run_with_retry(
+                lambda: client.invoke(docker, instance, argv, timeout=timeout, context=context),
+                max_attempts=max_attempts,
+                on_retry=notify,
+            )
+        else:
+            inspect_timeout = (
+                timeout_override if timeout_override is not None else client.DEFAULT_TIMEOUT
+            )
+
+            def probe_once() -> client.ExecResult:
+                # Re-inspect right before every Probe, a retried one included
+                # (spec section 12.2): the container may have started meanwhile.
+                target = client.inspect_probe_target(
+                    docker, instance, timeout=inspect_timeout, context=context
+                )
+                return client.invoke_probe(docker, target, argv, timeout=timeout, context=context)
+
+            result = client.run_with_retry(probe_once, max_attempts=max_attempts, on_retry=notify)
         envelope = client.interpret(result)
     except client.ClientError as exc:
         return _print_client_error(exc, use_json)
@@ -1499,7 +1511,9 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_docker_arguments(command_parser)
     _add_timeout_arguments(command_parser, timeout_help=_READ_TIMEOUT_HELP)
     queue_parser = sub.add_parser(
-        "queue", help="list the tracker items a running instance would claim (Queue Count)"
+        "queue",
+        help="list the tracker items an instance would claim (Queue Count); "
+        "a stopped instance is read through a Probe",
     )
     queue_parser.add_argument("instance", help="instance name from the discovery labels")
     queue_parser.add_argument(

@@ -48,6 +48,7 @@ A consumer passes the consumer suite when it classifies every fixture as `index.
 | Attempt Archives | `attempts-list`, `attempts-list-paged`, `attempts-show-sealed`, `attempts-show-unsealed`, `attempts-not-found`, `attempts-export-not-found`, plus `attempts-show-tool-calls` for a contract 1.2 manifest (tool calls paired with their results by `call_id`, model outputs, a Sub-agent conversation, an interrupted call) |
 | Offline Read | `offline-status-halted`, `offline-identity-running` (`rejected` / `instance_running`) |
 | Queue (since 1.3) | `queue-list` (a whole read), `queue-list-truncated` (`--limit` caps `items`, not `count`), `queue-list-incomplete` (`complete: false`), `queue-list-unavailable` (exit 8, `unavailable` with `details.reason`), `queue-list-offline` and `queue-list-unsupported` (`unsupported`) |
+| Probe (since 1.3) | `queue-list-probe` (`queue list` of a stopped instance through `--probe` and `--`), `queue-list-probe-unsupported` (any other operation under `--probe` is `unsupported` with `details.mode: "probe"`), `queue-list-probe-running` (`rejected` / `instance_running`) |
 | Rejections | `rejected`, `repository-mismatch`, `payload-mismatch`, `invalid-argument`, `invalid-argument-after-0`, `usage`, `internal-not-stored` |
 | Unsupported and version | `unsupported`, `contract-mismatch` |
 | Ambiguous outcomes | `agent-unreachable`, `internal` |
