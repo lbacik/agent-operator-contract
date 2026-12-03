@@ -7,7 +7,10 @@ them. It is built as a Docker image in CI and never published.
 - [`agentctl`](agentctl): the contract CLI at `/usr/local/bin/agentctl`. It
   uses the shared part of the library (`agent_operator_contract.shared`) to
   parse argv and render replies. It serves `identity`, `status`, the
-  `command` read and `attempts list` / `attempts show` plus the core
+  `command` read, `attempts list` / `attempts show` and the optional
+  `queue list` (capability `queue`: the eligible issues of its fake tracker
+  that no active or Retained Attempt holds, in its Claim order, lane
+  `select`, without locking or writing anything) plus the core
   mutations `stop` and `resume` (a minimal `stop --after` plan and a one-shot
   `next issue` priority) with
   durable Intake, Claims and Attempts on its state volume. The engine opens a
@@ -34,7 +37,11 @@ them. It is built as a Docker image in CI and never published.
   for the requested duration), `defer-publication`
   (leaves a publication effect pending at restart) and `fail-finalization`
   (the next finishing Attempt becomes a Retained Attempt that only
-  `recovery retry` or `recovery release` clears). State mutations run
+  `recovery retry` or `recovery release` clears) and, since harness protocol
+  1.2, `set-tracker` in all three states: `unavailable` makes `queue list`
+  answer `unavailable` with the given reason, `partial` makes it see the
+  first half of the queue (rounded up) and answer `complete: false`, and `ok`
+  restores whole reads. State mutations run
   inside the container over `docker exec`, so the stub engine honors holds,
   crashes, Halts, deferred publication and Retained Attempts across
   restarts.
@@ -48,7 +55,7 @@ docker build -f stub-producer/Dockerfile -t stub-producer:ci .
 STUB_PRODUCER_IMAGE=stub-producer:ci \
   uv run python -m agent_operator_contract.producer_suite \
     --harness ./stub-producer/harness \
-    --capabilities stop-after,next-issue,operator-handoff,recovery-retry,recovery-release,errors-reset,pool \
+    --capabilities stop-after,next-issue,operator-handoff,recovery-retry,recovery-release,errors-reset,pool,queue \
     --require-all
 ```
 

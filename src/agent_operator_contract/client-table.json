@@ -32,7 +32,7 @@
   "client.unsupported_capability": {
     "exit_code": 3,
     "retryable": false,
-    "meaning": "The instance's identity does not advertise the capability the mutation needs; the mutation was not sent."
+    "meaning": "The instance's identity does not advertise the capability the operation needs (a mutation, or a capability-gated read such as queue list); the operation was not sent."
   },
   "client.usage": {
     "exit_code": 2,
@@ -42,7 +42,7 @@
   "client.instance_stopped": {
     "exit_code": 1,
     "retryable": false,
-    "meaning": "The instance is stopped; a mutation is never sent to a stopped instance. Read it offline instead."
+    "meaning": "The instance is stopped; a mutation is never sent to a stopped instance, and queue list reads only a running one. Read the rest offline instead."
   },
   "client.instance_running": {
     "exit_code": 1,

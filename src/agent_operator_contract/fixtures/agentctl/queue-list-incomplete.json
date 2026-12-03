@@ -1,0 +1,11 @@
+{
+  "argv": [
+    "--contract",
+    "1",
+    "queue",
+    "list"
+  ],
+  "exit_code": 0,
+  "stdout": "{\"contract\":\"1.3\",\"ok\":true,\"result\":{\"complete\":false,\"count\":{\"basis\":\"measured\",\"reason\":\"tracker pagination cut after the first page\",\"unit\":\"count\",\"value\":1},\"items\":[{\"kind\":\"issue\",\"lane\":\"sweep\",\"number\":42,\"repository\":\"example-owner/example-repo\"}],\"observed_at\":\"2026-11-06T09:12:03Z\"}}\n",
+  "stderr": ""
+}

@@ -13,7 +13,7 @@ from typing import Any
 from agent_operator_contract import documents
 
 
-def test_harness_verbs_are_the_fifteen_spec_verbs() -> None:
+def test_harness_verbs_are_the_sixteen_spec_verbs() -> None:
     assert documents.HARNESS_VERBS == (
         "setup",
         "teardown",
@@ -30,6 +30,7 @@ def test_harness_verbs_are_the_fifteen_spec_verbs() -> None:
         "grow-archive",
         "defer-publication",
         "fail-finalization",
+        "set-tracker",
     )
 
 
@@ -57,8 +58,8 @@ def test_harness_error_codes_match_the_spec_table() -> None:
     assert documents.HARNESS_EXIT_CODES == {"usage": 2, "unsupported": 3, "failed": 1}
 
 
-def test_harness_version_is_1_1() -> None:
-    assert documents.HARNESS_VERSION == "1.1"
+def test_harness_version_is_1_2() -> None:
+    assert documents.HARNESS_VERSION == "1.2"
 
 
 def _request(verb: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -66,14 +67,14 @@ def _request(verb: str, params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _reply(verb: str, result: dict[str, Any]) -> dict[str, Any]:
-    return {"harness": "1.1", "verb": verb, "ok": True, "result": result}
+    return {"harness": "1.2", "verb": verb, "ok": True, "result": result}
 
 
 def _error_reply(verb: str, code: str, details: dict[str, Any] | None = None) -> dict[str, Any]:
     error: dict[str, Any] = {"code": code, "message": "nope"}
     if details is not None:
         error["details"] = details
-    return {"harness": "1.1", "verb": verb, "ok": False, "error": error}
+    return {"harness": "1.2", "verb": verb, "ok": False, "error": error}
 
 
 def test_every_verb_has_a_request_example() -> None:
@@ -252,4 +253,34 @@ def test_fail_finalization_is_a_parameterless_one_shot() -> None:
 def test_a_one_zero_harness_reply_is_still_accepted() -> None:
     """A minor never invalidates an older reply: the suite reads 1.0 harnesses too."""
     reply = {"harness": "1.0", "verb": "release", "ok": True, "result": {"released": True}}
+    assert documents.validate_harness_reply(reply) == []
+
+
+def test_set_tracker_takes_a_reason_only_when_unavailable() -> None:
+    for state in documents.TRACKER_STATES:
+        params: dict[str, Any] = {"state": state}
+        if state == "unavailable":
+            assert documents.validate_harness_request(_request("set-tracker", params)) != []
+            params["reason"] = "tracker_unreachable"
+        assert documents.validate_harness_request(_request("set-tracker", params)) == [], state
+    with_reason = {"state": "partial", "reason": "rate_limited"}
+    assert documents.validate_harness_request(_request("set-tracker", with_reason)) != []
+    empty_reason = {"state": "unavailable", "reason": ""}
+    assert documents.validate_harness_request(_request("set-tracker", empty_reason)) != []
+    assert documents.validate_harness_request(_request("set-tracker", {"state": "down"})) != []
+    assert documents.validate_harness_request(_request("set-tracker", {})) != []
+    extra = {"state": "ok", "pages": 2}
+    assert documents.validate_harness_request(_request("set-tracker", extra)) != []
+
+
+def test_set_tracker_reply_echoes_a_known_state() -> None:
+    assert documents.validate_harness_reply(_reply("set-tracker", {"state": "ok"})) == []
+    assert documents.validate_harness_reply(_reply("set-tracker", {"state": "down"})) != []
+    assert documents.validate_harness_reply(_reply("set-tracker", {})) != []
+
+
+def test_unsupported_tracker_state_names_the_state() -> None:
+    details = {"what": "tracker-state", "name": "partial"}
+    reply = _error_reply("set-tracker", "unsupported", details)
+
     assert documents.validate_harness_reply(reply) == []

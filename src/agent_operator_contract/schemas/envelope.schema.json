@@ -41,7 +41,8 @@
             "contract_mismatch",
             "not_found",
             "agent_unreachable",
-            "internal"
+            "internal",
+            "unavailable"
           ]
         },
         "message": {
@@ -267,6 +268,39 @@
             "properties": {
               "retryable": {
                 "const": true
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "const": "unavailable"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "details"
+            ],
+            "properties": {
+              "retryable": {
+                "const": true
+              },
+              "details": {
+                "required": [
+                  "reason"
+                ],
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
               }
             }
           }

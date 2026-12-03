@@ -1,0 +1,7 @@
+{
+  "verb": "set-tracker",
+  "params": {
+    "state": "ok",
+    "reason": "tracker_unreachable"
+  }
+}

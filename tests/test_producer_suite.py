@@ -212,6 +212,8 @@ class _FakeProducer:
         self.hold: dict[str, Any] | None = None
         self.snapshots: dict[str, list[dict[str, Any]]] = {}
         self.grown: dict[str, bytes] = {}
+        self.tracker: dict[str, Any] = {"state": "ok"}
+        self.queue_flaws: set[str] = set()
 
     def _record(
         self,
@@ -348,6 +350,8 @@ class _FakeProducer:
         active = self.active_attempt
         free = active is None and not self.recovery_pending
         retained = isinstance(active, dict) and active.get("retained") is True
+        if isinstance(self.hold, dict) and self.hold.get("point") == "before-claim":
+            return
         if not (
             self.alive
             and not self.startup
@@ -546,6 +550,61 @@ class _FakeProducer:
             raise AssertionError(f"unexpected fake mutation: {operation!r}")
         return producer_suite.DockerResult(0, _ok({"command": record, "replayed": False}), "")
 
+    def _queue_list(self, argv: list[str]) -> producer_suite.DockerResult:
+        """Serve ``queue list`` like the stub, with optional ``queue_flaws``.
+
+        Each flaw models one broken producer: ``counts_claimed`` lists the
+        claimed issue, ``follows_intake`` answers an empty queue while Intake
+        is closed, ``limit_caps_count`` caps ``count`` with ``--limit``,
+        ``zero_when_unavailable`` answers a zero count for an unreadable
+        tracker, ``partial_is_complete`` hides a cut read, ``accepts_any_limit``
+        skips the ``--limit`` check and ``serves_offline`` answers offline.
+        """
+        offline = argv[2:3] == ["--offline"]
+        rest = argv[5:] if offline else argv[4:]
+        if "queue" not in self._ctx.capabilities:
+            return producer_suite.DockerResult(3, _fail("unsupported", {"capability": "queue"}), "")
+        if offline and "serves_offline" not in self.queue_flaws:
+            return producer_suite.DockerResult(3, _fail("unsupported", {"mode": "offline"}), "")
+        limit = 100
+        if rest:
+            if len(rest) != 2 or rest[0] != "--limit":
+                return producer_suite.DockerResult(2, _fail("usage"), "")
+            if not _is_int_in(rest[1], 1, 100) and "accepts_any_limit" not in self.queue_flaws:
+                return producer_suite.DockerResult(1, _fail("invalid_argument"), "")
+            limit = int(rest[1])
+        state = self.tracker.get("state")
+        if state == "unavailable" and "zero_when_unavailable" not in self.queue_flaws:
+            return producer_suite.DockerResult(
+                8, _fail("unavailable", {"reason": self.tracker["reason"]}), ""
+            )
+        held = self.active_attempt["issue_number"] if self.active_attempt else None
+        numbers = sorted(
+            issue
+            for issue in self.eligible
+            if issue != held or "counts_claimed" in self.queue_flaws
+        )
+        if state == "unavailable" or (
+            self.intake == "closed" and "follows_intake" in self.queue_flaws
+        ):
+            numbers = []
+        complete = state != "partial" or "partial_is_complete" in self.queue_flaws
+        if state == "partial":
+            numbers = numbers[: (len(numbers) + 1) // 2]
+        counted = len(numbers)
+        if "limit_caps_count" in self.queue_flaws:
+            counted = min(counted, limit)
+        result = {
+            "items": [
+                {"repository": self._ctx.repository, "kind": "issue", "number": n, "lane": "pick"}
+                for n in numbers[:limit]
+            ],
+            "count": {"value": counted, "unit": "count", "basis": "measured"},
+            "complete": complete,
+            "observed_at": self._observed_at(),
+        }
+        return producer_suite.DockerResult(0, _ok(result), "")
+
     def _advance_handoff(self, request_id: str) -> None:
         """Complete a cooperative handoff once enough ``command`` reads passed."""
         pending = self.pending_handoff
@@ -636,6 +695,8 @@ class _FakeProducer:
                         0, _ok({"attempt": summary, "manifest": manifest}), ""
                     )
             return producer_suite.DockerResult(5, _fail("not_found"), "")
+        if argv[2:4] == ["queue", "list"] or argv[2:5] == ["--offline", "queue", "list"]:
+            return self._queue_list(argv)
         if argv == ["--contract", "1", "stop", "--after"]:
             return producer_suite.DockerResult(2, _fail("usage"), "")
         if argv == ["--contract", "2", "status"]:
@@ -995,6 +1056,13 @@ def test_scenario_ids_are_stable() -> None:
         "errors-reset",
         "offline-reads",
         "offline-while-running",
+        "queue-list",
+        "queue-list-intake-closed",
+        "queue-list-limit",
+        "queue-list-invalid-limit",
+        "queue-list-offline",
+        "queue-list-unavailable",
+        "queue-list-partial",
     ]
 
 
@@ -1046,6 +1114,9 @@ def test_run_all_passes_with_hold_lock_not_run(fakes: _FakeProducer) -> None:
     assert by_id["errors-reset"].status == "not_run"
     assert by_id["offline-reads"].status == "not_run"
     assert by_id["offline-while-running"].status == "not_run"
+    for scenario_id in producer_suite.OPERATION_COVERAGE["queue list [--limit N]"]:
+        assert by_id[scenario_id].status == "not_run", scenario_id
+        assert "capability 'queue' is not advertised" in by_id[scenario_id].detail
 
 
 def test_mutation_scenarios_fail_when_replay_changes_the_record(
@@ -1379,6 +1450,9 @@ def _support_claims(monkeypatch: pytest.MonkeyPatch, producer: _FakeProducer) ->
         if verb == "fail-finalization":
             producer.fail_finalization = True
             return producer_suite.HarnessResult("ok", {"armed": True}, "")
+        if verb == "set-tracker":
+            producer.tracker = dict(params)
+            return producer_suite.HarnessResult("ok", {"state": params["state"]}, "")
         if verb == "release":
             hold, producer.hold = producer.hold, None
             if producer.startup:
@@ -2926,3 +3000,201 @@ def test_settle_leaves_a_recovering_instance_without_a_retained_attempt_alone(
     assert not any(
         entry["record"]["kind"].startswith("recovery_") for entry in full_fakes.commands.values()
     )
+
+
+QUEUE_CTX = dataclasses.replace(CTX, capabilities=["next-issue", "queue", "stop-after"])
+
+QUEUE_SCENARIOS = producer_suite.OPERATION_COVERAGE["queue list [--limit N]"]
+
+
+def _queue_producer(monkeypatch: pytest.MonkeyPatch, *flaws: str) -> _FakeProducer:
+    """A fake producer that advertises ``queue`` behind a harness with set-tracker."""
+    producer = _FakeProducer(QUEUE_CTX)
+    producer.queue_flaws = set(flaws)
+    monkeypatch.setattr(producer_suite, "_docker_exec", producer.handle)
+    _support_claims(monkeypatch, producer)
+    return producer
+
+
+def _queue_outcomes(ctx: producer_suite.SuiteContext) -> dict[str, producer_suite.ScenarioOutcome]:
+    harness = ["fake-harness"]
+    outcomes = [
+        producer_suite.scenario_queue_list(ctx, harness),
+        producer_suite.scenario_queue_list_intake_closed(ctx, harness),
+        producer_suite.scenario_queue_list_limit(ctx, harness),
+        producer_suite.scenario_queue_list_invalid_limit(ctx),
+        producer_suite.scenario_queue_list_offline(ctx),
+        producer_suite.scenario_queue_list_unavailable(ctx, harness),
+        producer_suite.scenario_queue_list_partial(ctx, harness),
+    ]
+    return {outcome.scenario_id: outcome for outcome in outcomes}
+
+
+def test_queue_scenarios_pass_and_leave_a_clean_instance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    producer = _queue_producer(monkeypatch)
+
+    outcomes = _queue_outcomes(QUEUE_CTX)
+
+    assert sorted(outcomes) == sorted(QUEUE_SCENARIOS)
+    for outcome in outcomes.values():
+        assert outcome.status == "passed", (outcome.scenario_id, outcome.detail)
+    assert producer.eligible == set()
+    assert producer.tracker == {"state": "ok"}
+    assert producer.intake == "open"
+    assert producer.active_attempt is None
+
+
+@pytest.mark.parametrize(
+    ("flaw", "scenario_id"),
+    [
+        ("counts_claimed", "queue-list"),
+        ("follows_intake", "queue-list-intake-closed"),
+        ("limit_caps_count", "queue-list-limit"),
+        ("accepts_any_limit", "queue-list-invalid-limit"),
+        ("serves_offline", "queue-list-offline"),
+        ("zero_when_unavailable", "queue-list-unavailable"),
+        ("partial_is_complete", "queue-list-partial"),
+    ],
+)
+def test_queue_scenario_fails_on_a_broken_producer(
+    monkeypatch: pytest.MonkeyPatch, flaw: str, scenario_id: str
+) -> None:
+    _queue_producer(monkeypatch, flaw)
+
+    outcome = _queue_outcomes(QUEUE_CTX)[scenario_id]
+
+    assert outcome.status == "failed", outcome.detail
+
+
+def test_queue_scenarios_needing_set_tracker_do_not_run_without_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    producer = _queue_producer(monkeypatch)
+    supported = producer_suite._call_harness
+
+    def no_tracker(
+        cmd: Any, verb: str, params: dict[str, Any], timeout: float
+    ) -> producer_suite.HarnessResult:
+        if verb == "set-tracker":
+            return producer_suite.HarnessResult("unsupported", None, "verb:set-tracker")
+        return supported(cmd, verb, params, timeout)
+
+    monkeypatch.setattr(producer_suite, "_call_harness", no_tracker)
+
+    outcomes = _queue_outcomes(QUEUE_CTX)
+
+    for scenario_id in ("queue-list-unavailable", "queue-list-partial"):
+        assert outcomes[scenario_id].status == "not_run", outcomes[scenario_id].detail
+        assert "set-tracker" in outcomes[scenario_id].detail
+    assert outcomes["queue-list"].status == "passed"
+    assert producer.eligible == set()
+
+
+def test_queue_list_fails_when_an_item_names_another_repository(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    producer = _queue_producer(monkeypatch)
+    real = producer.handle
+
+    def foreign(
+        docker: str, container: str, exec_user: str, argv: list[str], timeout: float
+    ) -> producer_suite.DockerResult:
+        answered = real(docker, container, exec_user, argv, timeout)
+        if argv[2:4] == ["queue", "list"] and answered.exit_code == 0:
+            doc = json.loads(answered.stdout)
+            for item in doc["result"]["items"]:
+                item["repository"] = "someone/else"
+            return producer_suite.DockerResult(0, shared.render_document(doc), "")
+        return answered
+
+    monkeypatch.setattr(producer_suite, "_docker_exec", foreign)
+
+    outcome = producer_suite.scenario_queue_list(QUEUE_CTX, ["fake-harness"])
+
+    assert outcome.status == "failed"
+    assert "someone/else" in outcome.detail
+
+
+def test_queue_list_accepts_a_differently_cased_repository(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _queue_producer(monkeypatch)
+    upper = dataclasses.replace(QUEUE_CTX, repository=QUEUE_CTX.repository.upper())
+
+    assert (
+        producer_suite._check_queue_list(
+            _ok(
+                {
+                    "items": [
+                        {
+                            "repository": QUEUE_CTX.repository,
+                            "kind": "issue",
+                            "number": 1,
+                            "lane": "pick",
+                        }
+                    ],
+                    "count": {"value": 1, "unit": "count", "basis": "measured"},
+                    "complete": True,
+                    "observed_at": TIMESTAMP,
+                }
+            ),
+            0,
+            upper,
+        )
+        == []
+    )
+
+
+def test_queue_list_fails_when_slower_than_its_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _queue_producer(monkeypatch)
+    monkeypatch.setattr(producer_suite, "QUEUE_BUDGET_S", -1.0)
+
+    outcome = producer_suite.scenario_queue_list(QUEUE_CTX, ["fake-harness"])
+
+    assert outcome.status == "failed"
+    assert "budget" in outcome.detail
+
+
+def test_unsupported_capability_probes_queue_list_when_not_advertised(
+    fakes: _FakeProducer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[str]] = []
+    real = fakes.handle
+
+    def record(
+        docker: str, container: str, exec_user: str, argv: list[str], timeout: float
+    ) -> producer_suite.DockerResult:
+        calls.append(argv)
+        return real(docker, container, exec_user, argv, timeout)
+
+    monkeypatch.setattr(producer_suite, "_docker_exec", record)
+
+    outcome = producer_suite.scenario_unsupported_capability(CTX)
+
+    assert outcome.status == "passed", outcome.detail
+    assert ["--contract", "1", "queue", "list", "--limit", "1"] in calls
+
+
+def test_unsupported_capability_fails_when_queue_list_is_served_unadvertised(
+    fakes: _FakeProducer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = _FakeProducer(QUEUE_CTX)
+    real = fakes.handle
+
+    def leaky(
+        docker: str, container: str, exec_user: str, argv: list[str], timeout: float
+    ) -> producer_suite.DockerResult:
+        if argv[2:4] == ["queue", "list"]:
+            return served.handle(docker, container, exec_user, argv, timeout)
+        return real(docker, container, exec_user, argv, timeout)
+
+    monkeypatch.setattr(producer_suite, "_docker_exec", leaky)
+
+    outcome = producer_suite.scenario_unsupported_capability(CTX)
+
+    assert outcome.status == "failed"
+    assert outcome.detail.startswith("queue:")

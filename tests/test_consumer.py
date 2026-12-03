@@ -868,6 +868,7 @@ def test_mutation_timeout_defaults_follow_spec_section_3_3() -> None:
     assert client.timeout_for("resume") == 15.0
     assert client.timeout_for("attempts-list") == 15.0
     assert client.timeout_for("attempts-export") == 30.0
+    assert client.timeout_for("queue-list") == 30.0
     # The only caller is the mutation retry path: an unrecognized operation
     # carries the mutation default so a short timeout cannot manufacture an
     # ambiguous outcome.
@@ -2344,3 +2345,154 @@ def test_invalid_numeric_env_is_client_usage(
     assert doc["error"]["code"] == "client.usage"
     assert variable in str(doc["error"].get("message", ""))
     assert variable in completed.stderr.decode("utf-8")
+
+
+def _identity_with_capabilities(capabilities: list[str]) -> dict[str, Any]:
+    """The ``identity`` recording with its advertised capabilities replaced."""
+    recording = dict(json.loads((FIXTURES_DIR / "identity.json").read_text(encoding="utf-8")))
+    envelope = json.loads(recording["stdout"])
+    envelope["result"] = {**envelope["result"], "capabilities": capabilities}
+    stdout = json.dumps(envelope, sort_keys=True, separators=(",", ":")) + "\n"
+    return {**recording, "stdout": stdout}
+
+
+QUEUE_IDENTITY = _identity_with_capabilities(["next-issue", "stop-after", "queue"])
+IDENTITY_ARGV = ["--contract", "1", "identity"]
+QUEUE_ARGV = ["--contract", "1", "queue", "list"]
+
+
+def test_queue_renders_the_queue_list_for_a_terminal(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``agentfleet queue`` reads identity, then relays ``queue list`` (spec 7.7)."""
+    env = _fixture_env(
+        consumer_env, tmp_path, monkeypatch, ["queue-list"], {"identity": QUEUE_IDENTITY}
+    )
+    completed = _run_agentfleet(["queue", "web-1"], env)
+
+    assert completed.returncode == 0, completed.stderr
+    out = completed.stdout.decode("utf-8")
+    assert out.splitlines() == [
+        "queue_count: 3 count (measured)",
+        "observed_at: 2026-11-06T09:12:03Z",
+        "example-owner/example-repo#42 issue lane sweep",
+        "example-owner/example-repo#51 pull request lane relay",
+        "example-owner/example-repo#57 issue lane pickup",
+    ]
+    assert _exec_argvs(_recorded(consumer_env)) == [IDENTITY_ARGV, QUEUE_ARGV]
+
+
+def test_queue_json_relays_stdout_byte_for_byte(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = _fixture_env(
+        consumer_env, tmp_path, monkeypatch, ["queue-list"], {"identity": QUEUE_IDENTITY}
+    )
+    completed = _run_agentfleet(["queue", "web-1", "--json"], env)
+
+    fixture = documents.load_fixture("queue-list")
+    assert completed.returncode == 0
+    assert completed.stdout.decode("utf-8") == fixture["stdout"]
+    assert documents.validate_queue_list(json.loads(completed.stdout)["result"]) == []
+
+
+def test_queue_limit_is_passed_through_and_truncation_is_shown(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = _fixture_env(
+        consumer_env,
+        tmp_path,
+        monkeypatch,
+        ["queue-list-truncated"],
+        {"identity": QUEUE_IDENTITY},
+    )
+    completed = _run_agentfleet(["queue", "web-1", "--limit", "2"], env)
+
+    assert completed.returncode == 0, completed.stderr
+    lines = completed.stdout.decode("utf-8").splitlines()
+    assert lines[0] == "queue_count: 5 count (measured)"
+    assert lines[-1] == "showing 2 of 5"
+    assert _exec_argvs(_recorded(consumer_env)) == [
+        IDENTITY_ARGV,
+        [*QUEUE_ARGV, "--limit", "2"],
+    ]
+
+
+def test_queue_incomplete_read_is_marked_as_a_lower_bound(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = _fixture_env(
+        consumer_env,
+        tmp_path,
+        monkeypatch,
+        ["queue-list-incomplete"],
+        {"identity": QUEUE_IDENTITY},
+    )
+    completed = _run_agentfleet(["queue", "web-1"], env)
+
+    assert completed.returncode == 0, completed.stderr
+    first = completed.stdout.decode("utf-8").splitlines()[0]
+    assert first.startswith("queue_count: 1 count (measured)")
+    assert "incomplete" in first
+
+
+def test_queue_unavailable_exits_8_with_the_reason(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unreadable tracker is the producer's ``unavailable`` (spec section 4)."""
+    env = _fixture_env(
+        consumer_env,
+        tmp_path,
+        monkeypatch,
+        ["queue-list-unavailable"],
+        {"identity": QUEUE_IDENTITY},
+    )
+    completed = _run_agentfleet(["queue", "web-1"], env)
+
+    assert completed.returncode == 8
+    assert completed.stdout == b""
+    stderr = completed.stderr.decode("utf-8")
+    assert "unavailable" in stderr
+    assert "(reason: tracker_unreachable)" in stderr
+
+    as_json = _run_agentfleet(["queue", "web-1", "--json"], env)
+    assert as_json.returncode == 8
+    doc = json.loads(as_json.stdout)
+    assert doc["error"]["code"] == "unavailable"
+    assert doc["error"]["retryable"] is True
+
+
+def test_queue_refused_before_queue_list_when_capability_missing(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An instance not advertising ``queue`` is refused after the identity read."""
+    env = _fixture_env(
+        consumer_env,
+        tmp_path,
+        monkeypatch,
+        ["queue-list", "identity"],
+    )
+    completed = _run_agentfleet(["queue", "web-1", "--json"], env)
+
+    table = documents.client_table()
+    assert completed.returncode == int(table["client.unsupported_capability"]["exit_code"])
+    doc = json.loads(completed.stdout.decode("utf-8"))
+    assert documents.validate_client_envelope(doc) == []
+    assert doc["error"]["code"] == "client.unsupported_capability"
+    assert _exec_argvs(_recorded(consumer_env)) == [IDENTITY_ARGV]
+
+
+def test_queue_of_a_stopped_instance_is_refused_with_no_agentctl(
+    consumer_env: dict[str, Any],
+) -> None:
+    """``queue list`` reads a running instance only: no exec, no Offline Read."""
+    completed = _run_agentfleet(["queue", "web-2", "--json"], consumer_env["env"])
+
+    table = documents.client_table()
+    assert completed.returncode == int(table["client.instance_stopped"]["exit_code"])
+    doc = json.loads(completed.stdout.decode("utf-8"))
+    assert documents.validate_client_envelope(doc) == []
+    assert doc["error"]["code"] == "client.instance_stopped"
+    recorded = _recorded(consumer_env)
+    assert _exec_argvs(recorded) == []
+    assert _run_argvs(recorded) == []

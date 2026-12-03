@@ -89,6 +89,7 @@ def test_required_capability_maps_operations_to_the_spec_table() -> None:
     assert shared.required_capability("errors-reset", {}) == "errors-reset"
     assert shared.required_capability("identity", {}) is None
     assert shared.required_capability("command", {}) is None
+    assert shared.required_capability("queue-list", {}) == "queue"
 
 
 @pytest.mark.parametrize(
@@ -169,6 +170,56 @@ def test_check_order_contract_then_usage(argv: list[str], code: str) -> None:
 )
 def test_offline_mutations_are_unsupported(argv: list[str]) -> None:
     assert _failure(argv).code == "unsupported"
+
+
+@pytest.mark.parametrize(
+    ("argv", "code"),
+    [
+        (["--contract", "1", "queue"], "usage"),
+        (["--contract", "1", "queue", "show"], "usage"),
+        (["--contract", "1", "queue", "list", "--limit"], "usage"),
+        (["--contract", "1", "queue", "list", "--limit", "2", "--limit", "3"], "usage"),
+        (["--contract", "1", "queue", "list", "--before", "x"], "usage"),
+        (["--contract", "1", "queue", "list", "--limit", "0"], "invalid_argument"),
+        (["--contract", "1", "queue", "list", "--limit", "101"], "invalid_argument"),
+        (["--contract", "1", "queue", "list", "--limit", "07"], "invalid_argument"),
+        (["--contract", "1", "--offline", "queue", "list"], "unsupported"),
+        (["--contract", "1", "--offline", "queue", "list", "--limit", "0"], "unsupported"),
+    ],
+)
+def test_queue_list_follows_the_read_check_order(argv: list[str], code: str) -> None:
+    """``--contract`` -> usage -> capability or ``--offline`` -> ``--limit`` (spec 4.1)."""
+    assert _failure(argv, capabilities=frozenset({"queue"})).code == code
+
+
+def test_queue_list_offline_names_the_mode() -> None:
+    failure = _failure(
+        ["--contract", "1", "--offline", "queue", "list"], capabilities=frozenset({"queue"})
+    )
+
+    assert failure.details == {"mode": "offline"}
+    assert failure.request_id is None
+
+
+def test_queue_list_without_the_capability_is_unsupported_before_its_limit() -> None:
+    failure = _failure(
+        ["--contract", "1", "queue", "list", "--limit", "0"], capabilities=FULL_CAPABILITIES
+    )
+
+    assert failure.code == "unsupported"
+    assert failure.details == {"capability": "queue"}
+
+
+def test_queue_list_parses_its_limit() -> None:
+    parsed = shared.parse_argv(
+        ["--contract", "1", "queue", "list", "--limit", "100"], capabilities={"queue"}
+    )
+
+    assert isinstance(parsed, shared.ParsedCall)
+    assert parsed.operation == "queue-list"
+    assert parsed.arguments == {"limit": "100"}
+    assert parsed.capability == "queue"
+    assert parsed.request_id is None
 
 
 def test_capability_is_checked_before_argument_values() -> None:

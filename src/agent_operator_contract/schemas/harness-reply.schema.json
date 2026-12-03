@@ -8,7 +8,7 @@
     "harness": {
       "type": "string",
       "pattern": "^[0-9]+\\.[0-9]+$",
-      "description": "The harness protocol version, e.g. 1.1."
+      "description": "The harness protocol version, e.g. 1.2."
     },
     "verb": {
       "type": "string",
@@ -37,11 +37,11 @@
         },
         "details": {
           "type": "object",
-          "description": "For unsupported: what (verb, hold-point, crash-point, native-outcome or capability) and name. Extra keys (for example the supported values) are allowed.",
+          "description": "For unsupported: what (verb, hold-point, crash-point, native-outcome, capability or tracker-state) and name. Extra keys (for example the supported values) are allowed.",
           "properties": {
             "what": {
               "type": "string",
-              "enum": ["verb", "hold-point", "crash-point", "native-outcome", "capability"]
+              "enum": ["verb", "hold-point", "crash-point", "native-outcome", "capability", "tracker-state"]
             },
             "name": {
               "type": "string"
@@ -76,7 +76,8 @@
             "halt",
             "grow-archive",
             "defer-publication",
-            "fail-finalization"
+            "fail-finalization",
+            "set-tracker"
           ]}}}
     },
     {
@@ -321,6 +322,21 @@
       },
       "then": {
         "properties": {"result": {"type": "object", "required": ["armed"], "properties": {"armed": {"const": true}}}}
+      }
+    },
+    {
+      "if": {
+        "required": ["verb", "ok"],
+        "properties": {"verb": {"const": "set-tracker"}, "ok": {"const": true}}
+      },
+      "then": {
+        "properties": {
+          "result": {
+            "type": "object",
+            "required": ["state"],
+            "properties": {"state": {"enum": ["ok", "unavailable", "partial"]}}
+          }
+        }
       }
     },
     {

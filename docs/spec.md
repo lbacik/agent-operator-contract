@@ -90,6 +90,7 @@ The image ID and the volume mounts are taken from `docker inspect` of the stoppe
 | mutations | commit or reject within 10 s | 15 s |
 | `attempts list`, `attempts show` | answer within 5 s | 15 s |
 | `attempts export` | start streaming within 5 s | no total bound; 30 s without progress |
+| `queue list` | answer within 20 s; when the budget runs out, answer with what was read so far and `complete: false` (§7.7) | 30 s |
 
 These consumer timeouts are defaults that a consumer MAY let the operator override per call (for example a flag or an environment variable); an override bounds one Docker call, not the whole command.
 
@@ -113,7 +114,8 @@ Every operation except a successful `attempts export` writes **exactly one JSON 
 - `error.code` is the machine-readable cause. `message` is for humans and MUST NOT be parsed.
 - `retryable: true` means the same request (same request ID, same payload) may be sent again.
 - `request_id` is present when the failed call was a mutation that carried one.
-- `details` is an object of code-specific fields; consumers MUST ignore unknown keys. `contract_mismatch` MUST carry `details.supported`; the other codes carry `details` where this text names a key.
+- `details` is an object of code-specific fields; consumers MUST ignore unknown keys. `contract_mismatch` MUST carry `details.supported` and `unavailable` MUST carry `details.reason`; the other codes carry `details` where this text names a key.
+- `unavailable` (since 1.3) is answered only by `queue list`. A producer that cannot read the tracker MUST answer it instead of a zero Queue Count. `details.reason` is a non-empty string from an open set: this version defines `tracker_unreachable` (the tracker did not answer), `credentials_missing` (the producer has no credentials to read it) and `rate_limited` (the tracker refused the read for its rate limit). An engine MAY add a reason named `native.<name>`. A consumer MUST render a reason it does not know as unknown.
 
 | Exit | `error.code` | Meaning | `retryable` |
 | --- | --- | --- | --- |
@@ -128,6 +130,7 @@ Every operation except a successful `attempts export` writes **exactly one JSON 
 | 5 | `not_found` | Unknown request ID, Attempt or archive path. | false |
 | 6 | `agent_unreachable` | The CLI could not reach the engine process. For a mutation the outcome is **ambiguous**. | true |
 | 7 | `internal` | The engine answered but could not serve the request. For a mutation, ambiguous unless `details.stored: false`. | true |
+| 8 | `unavailable` | The tracker could not be read (`queue list`, §7.7). `details.reason` says why. | true |
 
 Exit codes 125, 126 and 127 belong to Docker (daemon error, not executable, not found) and are transport failures for the consumer; for a mutation they are ambiguous. A consumer MUST decide on `error.code`, using the exit code only as a coarse class and as a fallback when stdout is not a valid envelope. A consumer MAY resend an idempotent read after a Transport Failure (a `client.exec_failed` or `client.docker_unavailable` with no producer envelope); producer envelopes, including `retryable: true` ones, are relayed, never retried by this rule. A consumer's own `client.*` envelopes carry the contract version the client speaks (see `client-envelope.schema.json`), so their `contract` can differ from the producer's.
 
@@ -135,9 +138,12 @@ Exit codes 125, 126 and 127 belong to Docker (daemon error, not executable, not 
 
 A producer evaluates a call in this order and stops at the first failure: `--contract` major → argv grammar (`usage`) → capability (`unsupported`) → argument values (`invalid_argument`) → `--expect-repo` (`repository_mismatch`) → idempotency (`payload_mismatch` or replay) → state (`rejected`) → commit.
 
+`queue list` is a read, so its order is shorter: `--contract` major → argv grammar (`usage`) → capability, or `--offline` (`unsupported`) → the `--limit` value (`invalid_argument`) → the tracker read (`unavailable`).
+
 ## 5. Versions and Operator Capabilities
 
 - The contract version is `major.minor`. A minor adds optional capabilities, optional fields or new error `details`; it never removes or retypes a field, never changes a meaning, and never makes an optional field required. A major is breaking.
+- A minor MAY add an error code that only the operations of a capability added in the same minor return. A consumer of an older minor classifies an unknown code as malformed, but it never calls those operations, because it does not know the capability.
 - A producer serves exactly one major. A consumer MUST send `--contract <major>` on every call; a producer MUST reply `contract_mismatch` (exit 4) without executing anything when it differs.
 - Consumers MUST ignore unknown fields and unknown enum values in optional fields (rendering them as "unknown"), and MUST NOT infer compatibility from the backend name, the image tag or the library version.
 - `agentfleet` and the client library support majors N and N−1. With major 1 there is no N−1: the legacy `agentctl` protocol of simple-coding-agent is **not** a contract version and `agentfleet` does not speak it.
@@ -156,6 +162,7 @@ The mandatory core is never listed; it is implied by the major. `identity.capabi
 | `recovery-release` | `recovery release <attempt> --saved-at <location>` | |
 | `errors-reset` | `errors reset` | |
 | `pool` | — (declaration only) | Declaration only. The producer coordinates its Claims with other Managed Instances of the same Backend on its Target Repository. |
+| `queue` | `queue list [--limit N]` | Since 1.3. Reads the instance's **Queue Count** and the tracker items behind it (§7.7). Online only. |
 
 A consumer SHOULD hide or refuse an operation whose capability is not advertised, before submitting it. A producer MUST still answer `unsupported` (exit 3) if one arrives.
 
@@ -191,6 +198,7 @@ Every operation is `agentctl --contract 1 [--offline] <operation>`. Operations n
 | `attempts list [--limit N] [--before <cursor>]` | yes | `{"attempts": [AttemptSummary], "next_cursor": string\|null}`, newest first. `N` defaults to 20, maximum 100. The cursor is opaque. |
 | `attempts show <attempt-id>` | yes | `{"attempt": AttemptSummary, "manifest": [ManifestEntry]}` |
 | `attempts export <attempt-id> [--path <path>]...` | yes | A tar stream (§11.3). |
+| `queue list [--limit N]` | no | [`QueueList`](#77-queuelist), capability `queue`. `N` defaults to 100, minimum 1, maximum 100. |
 
 ### 6.2 Mutations
 
@@ -391,6 +399,47 @@ The optional fields link the artifacts of a **Tool Invocation** and the model ou
 
 JSON Schema cannot express the two rules across entries (one `call_id` per kind, and a Sealed result's call). The [schemas](../src/agent_operator_contract/schemas/) check each entry; `agent_operator_contract.documents` checks both.
 
+### 7.7 QueueList
+
+Since 1.3, the result of `queue list` (capability `queue`):
+
+```text
+items                 [QueueItem]       at most N (--limit, default 100)
+count                 Figure (count)    the Queue Count, basis "measured"
+complete              bool              false when the producer did not see the whole tracker
+observed_at           timestamp         when the tracker was read
+```
+
+`QueueItem`:
+
+```text
+repository            string            owner/name, the Target Repository
+kind                  "issue"|"pull_request"
+number                int               ≥ 1, the item's number in the tracker
+lane                  string            non-empty, backend-native and opaque
+```
+
+```json
+{"items": [{"repository": "acme/widgets", "kind": "issue", "number": 42, "lane": "sweep"},
+           {"repository": "acme/widgets", "kind": "pull_request", "number": 51, "lane": "relay"}],
+ "count": {"value": 2, "unit": "count", "basis": "measured"},
+ "complete": true,
+ "observed_at": "2026-11-06T09:12:03Z"}
+```
+
+- `count` is the instance's **Queue Count**: the number of tracker items on which it would now open a new Claim under its own eligibility rules, across every way its engine reaches a Claim. Its unit is `count` and its basis `measured`; its value is a whole number.
+- `count` counts each item's own eligibility only. It ignores Intake, `next issue` and everything else that blocks every Claim of the instance: a Retained Attempt, the infrastructure-error guard and a Halt. It excludes the items held by the active Attempt or by a Retained Attempt.
+- `--limit N` caps only `items`, never `count`. `items` holds items that `count` counts, so it is never longer than `count`; a consumer sees a truncated list as fewer `items` than `count`.
+- `complete: false` means only that the producer did not see the whole tracker: the tracker's pagination was cut, or the read ran out of its 20 s budget (§3.3). `count` is then a lower bound: it counts what was seen, and `items` holds what was seen, still at most N. `complete: true` means the producer read the whole tracker.
+- `items` SHOULD be in the order in which the engine would open Claims. The order is not a promise about the next Claim.
+- `repository` MUST equal the Target Repository, compared case-insensitively.
+- `lane` names the way the engine reaches a Claim on the item (for example coding-agent's `sweep`, `pickup`, `relay` or `resume`). It is backend-native and opaque, for display only like `native_phase`, and carries no `native.` prefix. Consumers MUST NOT drive behavior from it.
+- A tracker that cannot be read is `unavailable` (§4), never a zero `count`. An unknown Queue Count is never zero.
+- `queue list` has no side effects: it takes no engine lock, writes nothing, opens no Claim and does not serialize with the Claim boundary, so a Claim may open or close while it reads. It is the only read allowed tracker network I/O. The §9.1 rule for `identity`, `status` and `command` is unchanged.
+- `queue list` is not available offline: with `--offline` it answers `unsupported` (§6).
+
+JSON Schema cannot express that `items` is never longer than `count`. The [`queue-list` schema](../src/agent_operator_contract/schemas/queue-list.schema.json) checks the shape; `agent_operator_contract.documents` also checks the length, and a consumer that knows the Target Repository compares each `repository` with it.
+
 ## 8. Operator Command semantics
 
 ### 8.1 Guarantees
@@ -521,7 +570,7 @@ A stopped Managed Instance remains observable without starting its engine, which
 - The consumer MUST check `docker inspect` that the container is not running, then runs the image with every volume of the container mounted read-only and with no network (§3.2).
 - The producer MUST serve `identity`, `status` (with `instance.state: "stopped"`, `last_halt`, `last_finished`, `recent_commands`), `command`, `attempts list`, `attempts show` and `attempts export` from the volume alone, without taking the volume lock and without writing anything.
 - If the producer detects a live engine holding the volume, it MUST answer `rejected` with `details.reason: "instance_running"`.
-- Mutations answer `unsupported` offline.
+- Mutations and `queue list` answer `unsupported` offline.
 - `recent_events` offline MAY be empty; the per-Attempt `events.jsonl` remains available.
 
 ## 13. Security and redaction
@@ -557,6 +606,9 @@ Each row is a conformance scenario (§15).
 | Offline Read while the container is running | Consumer refuses; producer answers `rejected` / `instance_running` if reached. |
 | Finalization fails at its boundary | The Attempt becomes a Retained Attempt in `current_attempt`; `instance.state` is `recovering`; no Claim opens until `recovery retry` or `recovery release`; neither changes the recorded verdict. |
 | Publication effect pending at restart | Recovery finishes it before new Claims; `instance.state` is `recovering` meanwhile; no command changes a recorded verdict. |
+| `queue list` while an Attempt holds a Claim or Intake is closed | The item held by the Attempt is not counted or listed; closing Intake leaves `count` unchanged. |
+| Tracker unreadable during `queue list` | `unavailable` (exit 8, retryable) with `details.reason`; never a zero `count`. |
+| Tracker read cut short | `complete: false`; `count` is a lower bound and `items` holds what was seen. |
 
 ## 15. Conformance
 
@@ -577,23 +629,23 @@ Each engine supplies a **Conformance Harness**: an executable that runs on the h
 <harness> <verb> '<request-json>'
 ```
 
-- `<verb>` is one of the fifteen verbs below.
+- `<verb>` is one of the sixteen verbs below.
 - `<request-json>` is an object `{"verb": "<verb>", "params": {...}}`: the verb repeated from argv plus the verb's parameters. The argv verb and the document verb MUST agree; a mismatch is a usage error.
 - Every invocation writes exactly one JSON document followed by a newline to stdout, also for usage errors. stderr is free-form diagnostics and MUST NOT be parsed.
 - Exit codes mirror the contract's classes: `0` for `ok:true`, `1` for `failed`, `2` for `usage`, `3` for `unsupported`.
 
 ```json
-{"harness": "1.1", "verb": "hold", "ok": true,
+{"harness": "1.2", "verb": "hold", "ok": true,
  "result": {"point": "before-claim", "attempt_id": null}}
 ```
 
 ```json
-{"harness": "1.1", "verb": "hold", "ok": false,
+{"harness": "1.2", "verb": "hold", "ok": false,
  "error": {"code": "unsupported", "message": "this engine cannot pause after the outcome is recorded",
            "details": {"what": "hold-point", "name": "after-outcome"}}}
 ```
 
-- `harness` is the harness protocol's `major.minor`, currently `1.1`. A minor adds verbs or optional parameters; it never removes or retypes a field, never changes a meaning, and never makes an optional parameter required.
+- `harness` is the harness protocol's `major.minor`, currently `1.2`. Version 1.2 adds the verb `set-tracker` and the `unsupported` value `tracker-state`. A minor adds verbs or optional parameters; it never removes or retypes a field, never changes a meaning, and never makes an optional parameter required.
 - `verb` echoes the invoked verb. It is absent only when the invocation named no verb; a `usage` reply to an unknown verb echoes it as given.
 - The request and reply shapes below are described in prose; [`harness-request.schema.json`](../src/agent_operator_contract/schemas/harness-request.schema.json) and [`harness-reply.schema.json`](../src/agent_operator_contract/schemas/harness-reply.schema.json) are their normative machine-readable form. The examples under [`fixtures/harness/`](../src/agent_operator_contract/fixtures/harness/) and the negatives under [`fixtures/negative/`](../src/agent_operator_contract/fixtures/negative/) (`harness-request-*`, `harness-reply-*`) are checked against both the schemas and the shared library in CI, like the other documents.
 - Requests are strict and replies are lenient: a harness MUST reject unknown parameters with `usage`, so suite typos fail loudly, while the suite MUST ignore unknown `result` and `details` keys, so a minor can add fields.
@@ -606,7 +658,7 @@ Each engine supplies a **Conformance Harness**: an executable that runs on the h
 | 2 | `usage` | Malformed invocation: no verb, an unknown verb, an argv/document verb mismatch, unparsable JSON, parameters that fail the request schema. Nothing was steered. |
 | 3 | `unsupported` | The engine cannot do this. |
 
-An `unsupported` reply MUST name what is not supported in `details`: `details.what` is one of `verb`, `hold-point`, `crash-point`, `native-outcome` or `capability`, and `details.name` is the unsupported value. A harness MAY list what it does support under further `details` keys. A scenario that depends on an `unsupported` answer is reported as not run, never as passed. `failed` and `usage` fail the scenario: they mean the harness or the suite is broken, not that the engine lacks a feature.
+An `unsupported` reply MUST name what is not supported in `details`: `details.what` is one of `verb`, `hold-point`, `crash-point`, `native-outcome`, `capability` or `tracker-state`, and `details.name` is the unsupported value. A harness MAY list what it does support under further `details` keys. A scenario that depends on an `unsupported` answer is reported as not run, never as passed. `failed` and `usage` fail the scenario: they mean the harness or the suite is broken, not that the engine lacks a feature.
 
 #### Verbs
 
@@ -629,9 +681,10 @@ The harness manages one current instance: `setup` fails with `failed` while one 
 | `grow-archive` | `{attempt_id?, append_bytes}` (`attempt_id` may be `null`) | `{path, appended_bytes}` |
 | `defer-publication` | `{}` | `{armed: true}` |
 | `fail-finalization` | `{}` | `{armed: true}` |
+| `set-tracker` | `{state, reason?}` | `{state}` |
 
 - **`setup`** creates a fresh state volume and starts the instance from the engine's image with its fakes: no active Attempt, Intake open. It reports the six discovery facts: the container (name or ID), the image ID (as used for Offline Read), every volume as `{name, path}` with the in-container mount path, the exec user (never `root`), the Target Repository, and the advertised Operator Capabilities. `capabilities` asks the harness to enable that subset when the engine can toggle capabilities; an engine-fixed set is reported as-is. A request the harness cannot honour answers `unsupported` with `details.what: "capability"`. `config` carries opaque engine knobs; only `native.*` keys are allowed.
-- **`set-issue`** marks the fake issue `issue` (an integer `>= 1`) eligible or ineligible for selection. `title` is display text.
+- **`set-issue`** marks the fake issue `issue` (an integer `>= 1`) eligible or ineligible for selection. `title` is display text. An eligible issue that no active or Retained Attempt holds is counted and listed by `queue list` (§7.7).
 - **`hold`** pauses the next or the active Attempt at `point`. `scope` selects which: `next` holds the next Attempt even when one is active, `active` requires one (else `failed`); the default holds the active Attempt when one exists, else the next. The reply's `attempt_id` is the held Attempt, or null when the hold is armed for an Attempt that does not exist yet.
 
   | `point` | Meaning |
@@ -662,6 +715,7 @@ The harness manages one current instance: `setup` fails with `failed` while one 
 - **`grow-archive`** appends `append_bytes` to one file of the unsealed archive: the active Attempt's, or the named `attempt_id`'s when given. The reply names the grown `path` and the `appended_bytes`. The suite exports the archive and expects the torn read of §14: content that no longer matches its manifest `sha256`.
 - **`defer-publication`** arms a one-shot: the next finishing Attempt leaves its publication effect pending across the restart. Recovery finishes it before new Claims open; `instance.state` is `recovering` meanwhile, and no command changes a recorded verdict (§14). An engine whose publication is always synchronous answers `unsupported` with `details.what: "verb"`.
 - **`fail-finalization`** arms a one-shot: the next finishing Attempt fails at its finalization boundary (publication, issue release or cleanup) after its verdict is recorded and becomes a Retained Attempt (§14). It remains the `current_attempt` with `instance.state: "recovering"`; no Claim opens until an operator decides with `recovery retry` or `recovery release`. Neither command changes its recorded verdict. An engine that cannot fail its finalization answers `unsupported` with `details.what: "verb"`.
+- **`set-tracker`** (since 1.2) sets how the instance's fake tracker answers `queue list` (§7.7) until the next `set-tracker` or `teardown`. `state` is `ok`, `unavailable` or `partial`. `reason` is required with `unavailable` and forbidden otherwise; it is the `details.reason` (§4) that the following `queue list` calls answer with. `unavailable` makes the following `queue list` calls fail with `unavailable`; `partial` makes them answer `complete: false` with what the producer saw; `ok` restores whole reads. A fresh instance starts at `ok`. A state the engine cannot simulate answers `unsupported` with `details.what: "tracker-state"` and `details.name` naming the state; an engine with no such verb answers `details.what: "verb"`.
 
 ## 16. Backend mapping notes (informative)
 

@@ -2,8 +2,9 @@
 
 Covers the reply envelope and ``Identity`` (spec sections 4 and 7.1), the
 consumer fixture format (spec section 15), the ``agentfleet`` client error
-envelope (``client.`` codes), the ``agentfleet ls --json`` listing and the
-conformance harness protocol (spec section 15.1). Standard library only: this
+envelope (``client.`` codes), the ``agentfleet ls --json`` listing, the
+``queue list`` result (spec section 7.7) and the conformance harness protocol
+(spec section 15.1). Standard library only: this
 module mirrors the JSON Schemas in ``schemas/`` rule for rule, so engines and
 consumers without a JSON Schema engine reach the same verdicts. It is not a
 general JSON Schema engine; agreement with the schemas is tested on the whole
@@ -95,6 +96,7 @@ SCHEMA_NAMES: tuple[str, ...] = (
     "attempts-show",
     "contract-event",
     "export-manifest",
+    "queue-list",
 )
 
 STATUS_STATES: tuple[str, ...] = (
@@ -248,14 +250,34 @@ LIBRARY_ONLY_NEGATIVES: frozenset[str] = frozenset(
     {
         "attempts-show-duplicate-call-id",
         "attempts-show-sealed-result-without-call",
+        "queue-list-more-items-than-count",
     }
 )
 """Negative examples only ``documents`` rejects.
 
 They break a rule across manifest entries (a ``call_id`` used twice in one kind,
-a Sealed ``tool_result`` without its ``tool_call``), which JSON Schema cannot
-express, so they are valid against the schema. Every other negative example is
-rejected by both.
+a Sealed ``tool_result`` without its ``tool_call``) or between two fields of a
+queue list (more ``items`` than ``count``), which JSON Schema cannot express,
+so they are valid against the schema. Every other negative example is rejected
+by both.
+"""
+
+QUEUE_ITEM_KINDS: tuple[str, ...] = ("issue", "pull_request")
+"""Every ``QueueItem.kind`` of spec section 7.7 (since 1.3)."""
+
+QUEUE_LIST_MAX_ITEMS = 100
+"""The largest ``queue list --limit`` and so the most ``items`` (spec section 6.1)."""
+
+UNAVAILABLE_REASONS: tuple[str, ...] = (
+    "tracker_unreachable",
+    "credentials_missing",
+    "rate_limited",
+)
+"""The ``unavailable`` ``details.reason`` values this version defines (spec section 4).
+
+The set is open: an engine may add ``native.<name>`` reasons, and a consumer
+renders a reason it does not know as unknown, so validation only requires a
+non-empty string.
 """
 
 STARTUP_CHECK_RESULTS: tuple[str, ...] = ("started", "ok", "skipped", "failed")
@@ -283,7 +305,7 @@ CONTRACT_EVENTS: tuple[str, ...] = (
 )
 """Every Contract Event name of spec section 10 (``native.`` names excluded)."""
 
-HARNESS_VERSION = "1.1"
+HARNESS_VERSION = "1.2"
 """The harness protocol version the suite speaks (spec section 15.1)."""
 
 HARNESS_VERBS: tuple[str, ...] = (
@@ -302,8 +324,12 @@ HARNESS_VERBS: tuple[str, ...] = (
     "grow-archive",
     "defer-publication",
     "fail-finalization",
+    "set-tracker",
 )
 """Every verb of the conformance harness protocol (spec section 15.1)."""
+
+TRACKER_STATES: tuple[str, ...] = ("ok", "unavailable", "partial")
+"""Every ``set-tracker`` state (spec section 15.1, since harness 1.2)."""
 
 HOLD_POINTS: tuple[str, ...] = (
     "before-claim",
@@ -335,6 +361,7 @@ HARNESS_UNSUPPORTED_WHAT: tuple[str, ...] = (
     "crash-point",
     "native-outcome",
     "capability",
+    "tracker-state",
 )
 """Values of ``error.details.what`` on a harness ``unsupported`` reply."""
 
@@ -496,6 +523,12 @@ def _validate_error(doc: dict[str, Any]) -> list[str]:
             or any(type(major) is not int or major < 1 for major in supported)
         ):
             errors.append("contract_mismatch requires details.supported: a list of majors")
+    if code == "unavailable":
+        reason = (
+            doc.get("details", {}).get("reason") if isinstance(doc.get("details"), dict) else None
+        )
+        if not _is_non_empty_string(reason):
+            errors.append("unavailable requires details.reason: a non-empty string")
     return errors
 
 
@@ -1032,6 +1065,80 @@ def validate_attempts_show(doc: object) -> list[str]:
     return errors
 
 
+def _validate_queue_item(doc: object, prefix: str) -> list[str]:
+    if not isinstance(doc, dict):
+        return [f"{prefix} must be an object"]
+    errors: list[str] = []
+    for key in ("repository", "kind", "number", "lane"):
+        if key not in doc:
+            errors.append(f"{prefix} is missing required property: {key!r}")
+    if "repository" in doc and not _matches(REPOSITORY_PATTERN, doc["repository"]):
+        errors.append(f"{prefix}.repository must be written owner/name")
+    if "kind" in doc and doc["kind"] not in QUEUE_ITEM_KINDS:
+        errors.append(f"{prefix}.kind {doc['kind']!r} is not a known 1.3 kind")
+    if "number" in doc and (type(doc["number"]) is not int or doc["number"] < 1):
+        errors.append(f"{prefix}.number must be an integer >= 1")
+    if "lane" in doc and not _is_non_empty_string(doc["lane"]):
+        errors.append(f"{prefix}.lane must be a non-empty string")
+    return errors
+
+
+def _validate_queue_count(doc: object, prefix: str) -> list[str]:
+    errors = _validate_figure_unit(doc, "count", prefix)
+    if not isinstance(doc, dict):
+        return errors
+    if "basis" in doc and doc["basis"] != "measured":
+        errors.append(f"{prefix}.basis must be 'measured'")
+    value = doc.get("value")
+    if "value" in doc and (type(value) is not int or value < 0):
+        errors.append(f"{prefix}.value must be an integer >= 0")
+    return errors
+
+
+def validate_queue_list(doc: object) -> list[str]:
+    """Check a ``queue list`` result; the empty list means valid (spec section 7.7).
+
+    The result is ``{"items": [QueueItem], "count": Figure, "complete": bool,
+    "observed_at": timestamp}``. ``count`` is a ``measured`` whole-number
+    Figure in unit ``count``, and ``items`` (at most 100) is never longer than
+    ``count``, a rule JSON Schema cannot express. Comparing each item's
+    ``repository`` with the Target Repository needs the instance's identity
+    and stays with the caller. Unknown fields are ignored so a minor can add
+    them.
+    """
+    if not isinstance(doc, dict):
+        return ["queue list result must be an object"]
+    errors: list[str] = []
+    for key in ("items", "count", "complete", "observed_at"):
+        if key not in doc:
+            errors.append(f"queue list result is missing required property: {key!r}")
+    items = doc.get("items")
+    if "items" in doc:
+        if not isinstance(items, list):
+            errors.append("queue list result.items must be an array")
+        elif len(items) > QUEUE_LIST_MAX_ITEMS:
+            errors.append(f"queue list result.items holds at most {QUEUE_LIST_MAX_ITEMS} entries")
+        else:
+            for index, entry in enumerate(items):
+                errors.extend(_validate_queue_item(entry, f"queue list result.items[{index}]"))
+    if "count" in doc:
+        count_errors = _validate_queue_count(doc["count"], "queue list result.count")
+        errors.extend(count_errors)
+        count = doc["count"].get("value") if isinstance(doc["count"], dict) else None
+        if (
+            not count_errors
+            and isinstance(items, list)
+            and type(count) is int
+            and len(items) > count
+        ):
+            errors.append("queue list result.items must not be longer than count")
+    if "complete" in doc and type(doc["complete"]) is not bool:
+        errors.append("queue list result.complete must be a boolean")
+    if "observed_at" in doc and not _validate_timestamp(doc["observed_at"]):
+        errors.append("queue list result.observed_at must be an RFC 3339 UTC timestamp")
+    return errors
+
+
 def validate_export_manifest(doc: object) -> list[str]:
     """Check an export ``manifest.json``; the empty list means valid (spec section 11.3).
 
@@ -1529,7 +1636,7 @@ def validate_harness_request(doc: object) -> list[str]:
         return errors
     verb = doc["verb"]
     if not isinstance(verb, str) or verb not in HARNESS_VERBS:
-        return [*errors, f"harness request verb {verb!r} is not a known 1.1 verb"]
+        return [*errors, f"harness request verb {verb!r} is not a known 1.2 verb"]
     if "params" not in doc:
         return [*errors, "harness request is missing required property: 'params'"]
     params = doc["params"]
@@ -1568,6 +1675,8 @@ def _validate_harness_params(verb: str, params: dict[str, Any]) -> list[str]:
         return _validate_halt_params(params)
     if verb == "grow-archive":
         return _validate_grow_archive_params(params)
+    if verb == "set-tracker":
+        return _validate_set_tracker_params(params)
     raise AssertionError(f"unreachable harness verb: {verb!r}")
 
 
@@ -1679,6 +1788,23 @@ def _validate_grow_archive_params(params: dict[str, Any]) -> list[str]:
     return errors
 
 
+def _validate_set_tracker_params(params: dict[str, Any]) -> list[str]:
+    errors = _unexpected_harness_params("set-tracker", params, {"state", "reason"})
+    state = params.get("state")
+    if "state" not in params:
+        errors.append("harness 'set-tracker' is missing required parameter: 'state'")
+    elif state not in TRACKER_STATES:
+        errors.append(f"harness 'set-tracker' state {state!r} is not a known tracker state")
+    if state == "unavailable":
+        if "reason" not in params:
+            errors.append("harness 'set-tracker' requires 'reason' with state 'unavailable'")
+        elif not _is_non_empty_string(params["reason"]):
+            errors.append("harness 'set-tracker' reason must be a non-empty string")
+    elif "reason" in params:
+        errors.append("harness 'set-tracker' takes 'reason' only with state 'unavailable'")
+    return errors
+
+
 def _is_usage_reply(doc: dict[str, Any]) -> bool:
     error = doc.get("error")
     return doc.get("ok") is False and isinstance(error, dict) and error.get("code") == "usage"
@@ -1698,7 +1824,7 @@ def validate_harness_reply(doc: object) -> list[str]:
         errors.append("harness reply verb must be a non-empty string")
     elif "verb" in doc and verb not in HARNESS_VERBS and not _is_usage_reply(doc):
         # Only a usage reply may echo an unknown verb (spec section 15.1).
-        errors.append(f"harness reply verb {verb!r} is not a known 1.1 verb")
+        errors.append(f"harness reply verb {verb!r} is not a known 1.2 verb")
     if "ok" not in doc:
         errors.append("harness reply is missing required property: 'ok'")
         return errors
@@ -1841,6 +1967,12 @@ def _validate_harness_result(verb: str, result: dict[str, Any]) -> list[str]:
     if verb in ("defer-publication", "fail-finalization"):
         if result.get("armed") is not True:
             return [f"harness {verb!r} result armed must be true"]
+        return []
+    if verb == "set-tracker":
+        if "state" not in result:
+            return ["harness 'set-tracker' result is missing required property: 'state'"]
+        if result["state"] not in TRACKER_STATES:
+            return [f"harness 'set-tracker' result state {result['state']!r} is not known"]
         return []
     raise AssertionError(f"unreachable harness verb: {verb!r}")
 

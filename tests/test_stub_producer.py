@@ -2593,3 +2593,194 @@ def test_harness_usage_error_echoes_the_argv_verb(argv: list[str]) -> None:
     assert doc["verb"] == argv[0]
     assert doc["error"]["code"] == "usage"
     assert documents.validate_harness_reply(doc) == []
+
+
+def _queue_env(tmp_path: Path) -> dict[str, str]:
+    env = _durable_env(tmp_path)
+    env["CONTRACT_CAPABILITIES"] = "next-issue,queue,stop-after"
+    return env
+
+
+def _queue_list(env: dict[str, str], *extra: str) -> tuple[int, dict[str, Any]]:
+    completed = _run_agentctl(["--contract", "1", "queue", "list", *extra], env)
+    doc = json.loads(completed.stdout)
+    assert completed.stdout.count("\n") == 1
+    assert documents.validate_envelope(doc) == []
+    if doc["ok"] is True:
+        assert documents.validate_queue_list(doc["result"]) == []
+        assert all(
+            shared.repositories_match(item["repository"], "example-owner/example-repo")
+            for item in doc["result"]["items"]
+        )
+    return completed.returncode, doc
+
+
+def _numbers(doc: dict[str, Any]) -> list[int]:
+    return [item["number"] for item in doc["result"]["items"]]
+
+
+def test_stub_queue_list_excludes_the_claimed_issue(tmp_path: Path) -> None:
+    env = _queue_env(tmp_path)
+    for issue in (9, 3, 5):
+        _set_issue(env, issue, True)
+    _set_issue(env, 4, False)
+    claimed = _status(env)["current_attempt"]
+    assert isinstance(claimed, dict)
+    assert claimed["issue"]["number"] == 3
+
+    exit_code, doc = _queue_list(env)
+
+    assert exit_code == 0
+    assert _numbers(doc) == [5, 9]
+    assert doc["result"]["count"] == {"value": 2, "unit": "count", "basis": "measured"}
+    assert doc["result"]["complete"] is True
+    assert {item["lane"] for item in doc["result"]["items"]} == {"select"}
+
+
+def test_stub_queue_list_ignores_intake_and_writes_nothing(tmp_path: Path) -> None:
+    env = _queue_env(tmp_path)
+    _set_issue(env, 7, True)
+    _set_issue(env, 8, True)
+    _patch_state(env, "doc['intake'] = 'closed'")
+    before = _state_file(env).read_bytes()
+
+    exit_code, doc = _queue_list(env)
+
+    assert exit_code == 0
+    assert doc["result"]["count"]["value"] == 2
+    assert _state_file(env).read_bytes() == before
+
+
+def test_stub_queue_list_ignores_a_retained_attempt_but_excludes_its_issue(
+    tmp_path: Path,
+) -> None:
+    env = _queue_env(tmp_path)
+    _set_issue(env, 11, True)
+    _set_issue(env, 12, True)
+    _status(env)
+    _patch_state(env, "doc['active_attempt']['retained'] = True\ndoc['recovery_pending'] = True")
+
+    _, doc = _queue_list(env)
+
+    assert _numbers(doc) == [12]
+
+
+def test_stub_queue_list_puts_the_priority_first(tmp_path: Path) -> None:
+    env = _queue_env(tmp_path)
+    for issue in (21, 22, 23):
+        _set_issue(env, issue, True)
+    _patch_state(
+        env,
+        "doc['intake'] = 'closed'\ndoc['priority'] = {'request_id': 'req-1', 'issue': 23}",
+    )
+
+    _, doc = _queue_list(env)
+
+    assert _numbers(doc) == [23, 21, 22]
+
+
+def test_stub_queue_list_limit_caps_items_not_count(tmp_path: Path) -> None:
+    env = _queue_env(tmp_path)
+    _patch_state(env, "doc['intake'] = 'closed'")
+    for issue in range(31, 36):
+        _set_issue(env, issue, True)
+
+    _, doc = _queue_list(env, "--limit", "2")
+
+    assert _numbers(doc) == [31, 32]
+    assert doc["result"]["count"]["value"] == 5
+
+
+@pytest.mark.parametrize("limit", ["0", "101"])
+def test_stub_queue_list_rejects_a_limit_out_of_range(tmp_path: Path, limit: str) -> None:
+    exit_code, doc = _queue_list(_queue_env(tmp_path), "--limit", limit)
+
+    assert exit_code == 1
+    assert doc["error"]["code"] == "invalid_argument"
+
+
+def test_stub_queue_list_is_unsupported_offline_and_without_the_capability(
+    tmp_path: Path,
+) -> None:
+    env = _queue_env(tmp_path)
+    offline = _run_agentctl(["--contract", "1", "--offline", "queue", "list"], env)
+    assert offline.returncode == 3
+    assert json.loads(offline.stdout)["error"]["details"] == {"mode": "offline"}
+
+    env["CONTRACT_CAPABILITIES"] = "stop-after"
+    exit_code, doc = _queue_list(env)
+    assert exit_code == 3
+    assert doc["error"]["details"] == {"capability": "queue"}
+
+
+def test_stub_queue_list_follows_the_fake_tracker_state(tmp_path: Path) -> None:
+    env = _queue_env(tmp_path)
+    _patch_state(env, "doc['intake'] = 'closed'")
+    for issue in (41, 42, 43):
+        _set_issue(env, issue, True)
+
+    _patch_state(env, "doc['tracker'] = {'state': 'unavailable', 'reason': 'rate_limited'}")
+    exit_code, doc = _queue_list(env)
+    assert exit_code == 8
+    assert doc["error"]["code"] == "unavailable"
+    assert doc["error"]["retryable"] is True
+    assert doc["error"]["details"] == {"reason": "rate_limited"}
+
+    _patch_state(env, "doc['tracker'] = {'state': 'partial'}")
+    exit_code, doc = _queue_list(env)
+    assert exit_code == 0
+    assert doc["result"]["complete"] is False
+    assert _numbers(doc) == [41, 42]
+    assert doc["result"]["count"]["value"] == 2
+
+    _patch_state(env, "doc['tracker'] = {'state': 'ok'}")
+    _, doc = _queue_list(env)
+    assert doc["result"]["complete"] is True
+    assert doc["result"]["count"]["value"] == 3
+
+
+def test_harness_set_tracker_steers_queue_list(tmp_path: Path) -> None:
+    agentctl_env, harness_env = _stub_stack(tmp_path)
+    agentctl_env["CONTRACT_CAPABILITIES"] = "queue"
+    _harness_verb(harness_env, "set-issue", {"issue": 51, "eligible": True})
+    _harness_verb(harness_env, "set-issue", {"issue": 52, "eligible": True})
+    _status(agentctl_env)
+
+    result = _harness_verb(
+        harness_env, "set-tracker", {"state": "unavailable", "reason": "credentials_missing"}
+    )
+    assert result == {"state": "unavailable"}
+    exit_code, doc = _queue_list(agentctl_env)
+    assert exit_code == 8
+    assert doc["error"]["details"]["reason"] == "credentials_missing"
+
+    assert _harness_verb(harness_env, "set-tracker", {"state": "partial"}) == {"state": "partial"}
+    _, doc = _queue_list(agentctl_env)
+    assert doc["result"]["complete"] is False
+
+    assert _harness_verb(harness_env, "set-tracker", {"state": "ok"}) == {"state": "ok"}
+    _, doc = _queue_list(agentctl_env)
+    assert doc["result"]["complete"] is True
+    assert _numbers(doc) == [52]
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"state": "unavailable"},
+        {"state": "ok", "reason": "rate_limited"},
+        {"state": "flaky"},
+        {"state": "ok", "pages": 1},
+    ],
+)
+def test_harness_set_tracker_validates_params(tmp_path: Path, params: dict[str, Any]) -> None:
+    completed = _run_harness(
+        ["set-tracker", json.dumps({"verb": "set-tracker", "params": params})],
+        _harness_env(tmp_path),
+    )
+
+    assert completed.returncode == 2
+    doc = json.loads(completed.stdout)
+    assert documents.validate_harness_reply(doc) == []
+    assert doc["error"]["code"] == "usage"
+    assert doc["harness"] == documents.HARNESS_VERSION

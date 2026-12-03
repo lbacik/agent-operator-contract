@@ -27,7 +27,7 @@ or through the helpers in `agent_operator_contract.documents` (`fixture_names`, 
 | --- | --- |
 | `success` | Exit 0, `ok:true`, and the effect (if any) committed. |
 | `replay` | Exit 0, `ok:true`, `result.replayed:true`: the request ID already existed with the identical payload and nothing new happened. |
-| `rejection` | A refused call, exit 1 (`rejected`, `repository_mismatch`, `payload_mismatch`, `invalid_argument`), exit 2 (`usage`) or exit 7 with `details.stored:false`. Nothing stored. |
+| `rejection` | A refused call, exit 1 (`rejected`, `repository_mismatch`, `payload_mismatch`, `invalid_argument`), exit 2 (`usage`), exit 7 with `details.stored:false`, or exit 8 (`unavailable`, a read the tracker could not serve; retryable). Nothing stored. |
 | `unsupported` | Exit 3: the operation or capability is not advertised. |
 | `contract_mismatch` | Exit 4: the consumer's `--contract` major is not the producer's. |
 | `not_found` | Exit 5: unknown request ID, Attempt or archive path. |
@@ -47,6 +47,7 @@ A consumer passes the consumer suite when it classifies every fixture as `index.
 | Capability mutations | `stop-after-accepted`, `next-issue-accepted`, `handoff-accepted`, `handoff-completed`, `handoff-rejected`, `recovery-retry-completed`, `recovery-retry-not-found`, `recovery-retry-rejected`, `recovery-release-completed`, `recovery-release-not-found`, `recovery-release-rejected`, `errors-reset-completed`, `errors-reset-rejected` |
 | Attempt Archives | `attempts-list`, `attempts-list-paged`, `attempts-show-sealed`, `attempts-show-unsealed`, `attempts-not-found`, `attempts-export-not-found`, plus `attempts-show-tool-calls` for a contract 1.2 manifest (tool calls paired with their results by `call_id`, model outputs, a Sub-agent conversation, an interrupted call) |
 | Offline Read | `offline-status-halted`, `offline-identity-running` (`rejected` / `instance_running`) |
+| Queue (since 1.3) | `queue-list` (the whole queue), `queue-list-truncated` (`--limit` caps `items`, not `count`), `queue-list-incomplete` (`complete: false`), `queue-list-unavailable` (exit 8, `unavailable` with `details.reason`), `queue-list-offline` and `queue-list-unsupported` (`unsupported`) |
 | Rejections | `rejected`, `repository-mismatch`, `payload-mismatch`, `invalid-argument`, `invalid-argument-after-0`, `usage`, `internal-not-stored` |
 | Unsupported and version | `unsupported`, `contract-mismatch` |
 | Ambiguous outcomes | `agent-unreachable`, `internal` |
@@ -54,6 +55,6 @@ A consumer passes the consumer suite when it classifies every fixture as `index.
 
 ## Coverage gates
 
-`tests/test_coverage_gates.py` fails the build when the spec outgrows this set: every `error.code` and every exit code of spec section 4 (0 to 7, and Docker's 125 to 127) appears in at least one fixture, and every `instance.state` has a Status Snapshot fixture. Every fixture validates against `schemas/fixture.schema.json`, and every envelope in it against the JSON Schemas.
+`tests/test_coverage_gates.py` fails the build when the spec outgrows this set: every `error.code` and every exit code of spec section 4 (0 to 8, and Docker's 125 to 127) appears in at least one fixture, and every `instance.state` has a Status Snapshot fixture. Every fixture validates against `schemas/fixture.schema.json`, and every envelope in it against the JSON Schemas.
 
 Sibling directories hold the other example sets: [`../harness/`](../harness/) for Conformance Harness requests and replies, and [`../negative/`](../negative/) for documents the validators must reject.

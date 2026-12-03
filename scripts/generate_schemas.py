@@ -39,6 +39,10 @@ REQUIRED_DETAILS: dict[str, dict[str, object]] = {
             }
         },
     },
+    "unavailable": {
+        "required": ["reason"],
+        "properties": {"reason": {"type": "string", "minLength": 1}},
+    },
 }
 
 

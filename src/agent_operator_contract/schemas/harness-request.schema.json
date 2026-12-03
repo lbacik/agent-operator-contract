@@ -23,7 +23,8 @@
         "halt",
         "grow-archive",
         "defer-publication",
-        "fail-finalization"
+        "fail-finalization",
+        "set-tracker"
       ],
       "description": "The harness verb, repeated from argv for dispatch and record-keeping."
     },
@@ -253,6 +254,33 @@
     {
       "if": {"properties": {"verb": {"const": "fail-finalization"}}, "required": ["verb"]},
       "then": {"properties": {"params": {"type": "object", "additionalProperties": false}}}
+    },
+    {
+      "if": {"properties": {"verb": {"const": "set-tracker"}}, "required": ["verb"]},
+      "then": {
+        "properties": {
+          "params": {
+            "type": "object",
+            "required": ["state"],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": ["ok", "unavailable", "partial"],
+                "description": "How the fake tracker answers queue list: ok (whole reads), unavailable (the read fails with reason) or partial (complete: false)."
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The details.reason of the unavailable answers; required with unavailable and forbidden otherwise."
+              }
+            },
+            "additionalProperties": false,
+            "if": {"properties": {"state": {"const": "unavailable"}}, "required": ["state"]},
+            "then": {"required": ["reason"]},
+            "else": {"not": {"required": ["reason"]}}
+          }
+        }
+      }
     }
   ]
 }

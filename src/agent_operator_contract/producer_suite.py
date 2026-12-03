@@ -61,6 +61,9 @@ ATTEMPTS_BUDGET_S = 5.0
 EXPORT_FIRST_BYTE_BUDGET_S = 5.0
 """Spec section 3.3 budget for ``attempts export`` to start streaming."""
 
+QUEUE_BUDGET_S = 20.0
+"""Spec section 3.3 budget for ``queue list`` (since 1.3)."""
+
 SNAPSHOT_MAX_BYTES = 256 * 1024
 """Spec section 9.1 bound for a Status Snapshot in compact JSON bytes."""
 
@@ -743,21 +746,52 @@ _CAPABILITY_PROBES: dict[str, list[str]] = {
     "recovery-release": ["recovery", "release", "attempt-1", "--saved-at", "somewhere"],
     "errors-reset": ["errors", "reset"],
 }
-"""One probe argv per optional capability with an operation.
+"""One probe argv per optional capability with a mutation.
 
 ``pool`` is a declaration without an operation, so there is nothing to
-invoke for it. Every probe carries a valid value: the failure must be the
-missing capability (``unsupported``), never the value (``invalid_argument``).
+invoke for it, and ``queue`` is a read, probed by ``_READ_CAPABILITY_PROBES``.
+Every probe carries a valid value: the failure must be the missing capability
+(``unsupported``), never the value (``invalid_argument``).
 """
+
+_READ_CAPABILITY_PROBES: dict[str, list[str]] = {
+    "queue": ["queue", "list", "--limit", "1"],
+}
+"""One probe argv per optional capability with a read; a read carries no request ID."""
+
+
+def _unsupported_read_checks(ctx: SuiteContext, scenario_id: str) -> ScenarioOutcome | None:
+    """Every unadvertised read capability answers ``unsupported`` naming it."""
+    for capability, probe in _READ_CAPABILITY_PROBES.items():
+        if capability in ctx.capabilities:
+            continue
+        answered = _exec(scenario_id, ["--contract", "1", *probe], ctx)
+        if isinstance(answered, ScenarioOutcome):
+            return answered
+        problems = _check_error(answered.stdout, answered.exit_code, "unsupported")
+        if problems:
+            return ScenarioOutcome(scenario_id, "failed", f"{capability}: {'; '.join(problems)}")
+        details = json.loads(answered.stdout)["error"].get("details")
+        if not isinstance(details, dict) or details.get("capability") != capability:
+            return ScenarioOutcome(
+                scenario_id,
+                "failed",
+                f"details.capability is not {capability!r}: {answered.stdout.strip()}",
+            )
+    return None
 
 
 def scenario_unsupported_capability(ctx: SuiteContext) -> ScenarioOutcome:
     """Every unadvertised capability answers ``unsupported`` with exit 3.
 
-    Each probe commits nothing (``command`` is ``not_found``) and the
-    request ID stays reusable for a supported operation.
+    Each mutation probe commits nothing (``command`` is ``not_found``) and
+    the request ID stays reusable for a supported operation; a read probe
+    (``queue list``) names the missing capability.
     """
     scenario_id = "unsupported-capability"
+    reads = _unsupported_read_checks(ctx, scenario_id)
+    if reads is not None:
+        return reads
     missing = [
         capability for capability in _CAPABILITY_PROBES if capability not in ctx.capabilities
     ]
@@ -4463,6 +4497,437 @@ def scenario_errors_reset(ctx: SuiteContext, harness_cmd: Sequence[str]) -> Scen
     return ScenarioOutcome(scenario_id, "passed")
 
 
+QUEUE_ARGV = ("--contract", "1", "queue", "list")
+"""The ``queue list`` read (spec section 6.1, capability ``queue``)."""
+
+
+def _check_queue_list(stdout: str, exit_code: int, ctx: SuiteContext) -> list[str]:
+    """Check a ``queue list`` reply: envelope, QueueList shape, Target Repository."""
+    problems = _check_ok_result(stdout, exit_code)
+    if problems:
+        return problems
+    result = json.loads(stdout)["result"]
+    problems = documents.validate_queue_list(result)
+    if problems:
+        return problems
+    for item in result["items"]:
+        if str(item["repository"]).casefold() != ctx.repository.casefold():
+            return [f"queue item repository {item['repository']!r} is not {ctx.repository!r}"]
+    return []
+
+
+def _read_queue(
+    ctx: SuiteContext, scenario_id: str, *extra: str
+) -> tuple[dict[str, Any] | None, ScenarioOutcome | None]:
+    """Read and validate one ``queue list`` result within its 20 s budget (spec 3.3)."""
+    elapsed, answered = _measure(ctx, scenario_id, [*QUEUE_ARGV, *extra])
+    if isinstance(answered, ScenarioOutcome):
+        return None, answered
+    problems = _check_queue_list(answered.stdout, answered.exit_code, ctx)
+    if problems:
+        return None, ScenarioOutcome(scenario_id, "failed", "; ".join(problems))
+    if elapsed > QUEUE_BUDGET_S:
+        return None, ScenarioOutcome(
+            scenario_id,
+            "failed",
+            f"queue list took {elapsed:.2f}s (budget {QUEUE_BUDGET_S:.2f}s)",
+        )
+    result: dict[str, Any] = json.loads(answered.stdout)["result"]
+    return result, None
+
+
+def _queued_numbers(result: dict[str, Any]) -> list[int]:
+    """The issue numbers a ``queue list`` result lists, in its order."""
+    return [int(item["number"]) for item in result["items"] if item.get("kind") == "issue"]
+
+
+def _set_issues(
+    ctx: SuiteContext,
+    harness_cmd: Sequence[str],
+    scenario_id: str,
+    issues: Sequence[int],
+    eligible: bool,
+) -> ScenarioOutcome | None:
+    """Mark each of ``issues`` eligible or ineligible through the harness."""
+    for issue in issues:
+        _, outcome = _harness(
+            ctx, harness_cmd, scenario_id, "set-issue", {"issue": issue, "eligible": eligible}
+        )
+        if outcome is not None:
+            return outcome
+    return None
+
+
+def _queue_cleanup(
+    ctx: SuiteContext,
+    harness_cmd: Sequence[str],
+    scenario_id: str,
+    issues: Sequence[int],
+    result: ScenarioOutcome,
+    *,
+    reset_tracker: bool = False,
+) -> ScenarioOutcome:
+    """Leave the instance as found: issues ineligible, tracker whole, Intake open.
+
+    Cleanup runs whatever the scenario's verdict; a cleanup failure replaces
+    only a passing verdict, so the first real problem stays the reported one.
+    ``reset_tracker`` restores whole tracker reads for a scenario that used
+    ``set-tracker``, unless the harness did not support it.
+    """
+    problems: list[ScenarioOutcome | None] = [
+        _set_issues(ctx, harness_cmd, scenario_id, issues, False)
+    ]
+    if reset_tracker and result.status != "not_run":
+        tracker = _call_harness(harness_cmd, "set-tracker", {"state": "ok"}, ctx.timeout)
+        if tracker.status == "error":
+            problems.append(
+                ScenarioOutcome(scenario_id, "failed", f"set-tracker ok failed: {tracker.detail}")
+            )
+    problems.append(_settle(ctx, harness_cmd, scenario_id))
+    for problem in problems:
+        if problem is not None and result.status == "passed":
+            return problem
+    return result
+
+
+def scenario_queue_list(ctx: SuiteContext, harness_cmd: Sequence[str]) -> ScenarioOutcome:
+    """Eligible issues are listed and counted; the claimed one is not (spec 7.7).
+
+    Three issues become eligible and a ``release`` lets the engine claim one.
+    ``queue list`` must then list and count the two unclaimed ones, never the
+    issue the active Attempt holds, within the 20 s budget.
+    """
+    scenario_id = "queue-list"
+    gated = _require_capability(ctx, scenario_id, "queue")
+    if gated is not None:
+        return gated
+    settled = _settle(ctx, harness_cmd, scenario_id)
+    if settled is not None:
+        return settled
+    issues = (301, 302, 303)
+    return _queue_cleanup(
+        ctx, harness_cmd, scenario_id, issues, _queue_list_checks(ctx, harness_cmd, issues)
+    )
+
+
+def _queue_list_checks(
+    ctx: SuiteContext, harness_cmd: Sequence[str], issues: Sequence[int]
+) -> ScenarioOutcome:
+    scenario_id = "queue-list"
+    outcome = _set_issues(ctx, harness_cmd, scenario_id, issues, True)
+    if outcome is not None:
+        return outcome
+    _, outcome = _harness(ctx, harness_cmd, scenario_id, "release", {})
+    if outcome is not None:
+        return outcome
+    snapshot, outcome = _snapshot(ctx, scenario_id)
+    if outcome is not None or snapshot is None:
+        return outcome or ScenarioOutcome(scenario_id, "failed", "no status for the claim")
+    current = snapshot.get("current_attempt")
+    if not isinstance(current, dict) or not isinstance(current.get("issue"), dict):
+        return ScenarioOutcome(scenario_id, "failed", "an eligible issue must open a claim")
+    claimed = current["issue"].get("number")
+    result, outcome = _read_queue(ctx, scenario_id)
+    if outcome is not None or result is None:
+        return outcome or ScenarioOutcome(scenario_id, "failed", "no queue list")
+    listed = _queued_numbers(result)
+    if claimed in listed:
+        return ScenarioOutcome(
+            scenario_id, "failed", f"the claimed issue {claimed} must not be listed: {listed}"
+        )
+    missing = [issue for issue in issues if issue != claimed and issue not in listed]
+    if missing:
+        return ScenarioOutcome(
+            scenario_id, "failed", f"eligible issues {missing} are not listed: {listed}"
+        )
+    count = result["count"]["value"]
+    if result["complete"] is True and count != len(result["items"]):
+        return ScenarioOutcome(
+            scenario_id,
+            "failed",
+            f"a whole read under the default limit lists every counted item:"
+            f" count {count}, {len(result['items'])} items",
+        )
+    return ScenarioOutcome(scenario_id, "passed")
+
+
+def scenario_queue_list_intake_closed(
+    ctx: SuiteContext, harness_cmd: Sequence[str]
+) -> ScenarioOutcome:
+    """Closing Intake leaves the Queue Count unchanged (spec 7.7).
+
+    A ``before-claim`` hold keeps the engine from claiming, so the only
+    difference between the two reads is Intake.
+    """
+    scenario_id = "queue-list-intake-closed"
+    gated = _require_capability(ctx, scenario_id, "queue")
+    if gated is not None:
+        return gated
+    settled = _settle(ctx, harness_cmd, scenario_id)
+    if settled is not None:
+        return settled
+    issues = (311, 312)
+    _, outcome = _harness(ctx, harness_cmd, scenario_id, "hold", {"point": "before-claim"})
+    if outcome is not None:
+        return outcome
+    return _queue_cleanup(
+        ctx, harness_cmd, scenario_id, issues, _intake_closed_checks(ctx, harness_cmd, issues)
+    )
+
+
+def _intake_closed_checks(
+    ctx: SuiteContext, harness_cmd: Sequence[str], issues: Sequence[int]
+) -> ScenarioOutcome:
+    scenario_id = "queue-list-intake-closed"
+    outcome = _set_issues(ctx, harness_cmd, scenario_id, issues, True)
+    if outcome is not None:
+        return outcome
+    opened, outcome = _read_queue(ctx, scenario_id)
+    if outcome is not None or opened is None:
+        return outcome or ScenarioOutcome(scenario_id, "failed", "no queue list")
+    steer = _ensure_intake(ctx, scenario_id, "closed")
+    if steer is not None:
+        return steer
+    closed, outcome = _read_queue(ctx, scenario_id)
+    if outcome is not None or closed is None:
+        return outcome or ScenarioOutcome(scenario_id, "failed", "no queue list")
+    for label, result in (("open", opened), ("closed", closed)):
+        missing = [issue for issue in issues if issue not in _queued_numbers(result)]
+        if missing:
+            return ScenarioOutcome(
+                scenario_id, "failed", f"with Intake {label}, eligible issues {missing} are missing"
+            )
+    if closed["count"]["value"] != opened["count"]["value"]:
+        return ScenarioOutcome(
+            scenario_id,
+            "failed",
+            f"closing Intake changed the Queue Count from {opened['count']['value']}"
+            f" to {closed['count']['value']}",
+        )
+    return ScenarioOutcome(scenario_id, "passed")
+
+
+def scenario_queue_list_limit(ctx: SuiteContext, harness_cmd: Sequence[str]) -> ScenarioOutcome:
+    """``--limit`` caps ``items`` but never ``count`` (spec 7.7).
+
+    Intake is closed first so no Claim changes the queue between the reads.
+    """
+    scenario_id = "queue-list-limit"
+    gated = _require_capability(ctx, scenario_id, "queue")
+    if gated is not None:
+        return gated
+    settled = _settle(ctx, harness_cmd, scenario_id)
+    if settled is not None:
+        return settled
+    steer = _ensure_intake(ctx, scenario_id, "closed")
+    if steer is not None:
+        return steer
+    issues = (321, 322, 323)
+    return _queue_cleanup(
+        ctx, harness_cmd, scenario_id, issues, _limit_checks(ctx, harness_cmd, issues)
+    )
+
+
+def _limit_checks(
+    ctx: SuiteContext, harness_cmd: Sequence[str], issues: Sequence[int]
+) -> ScenarioOutcome:
+    scenario_id = "queue-list-limit"
+    outcome = _set_issues(ctx, harness_cmd, scenario_id, issues, True)
+    if outcome is not None:
+        return outcome
+    whole, outcome = _read_queue(ctx, scenario_id)
+    if outcome is not None or whole is None:
+        return outcome or ScenarioOutcome(scenario_id, "failed", "no queue list")
+    capped, outcome = _read_queue(ctx, scenario_id, "--limit", "1")
+    if outcome is not None or capped is None:
+        return outcome or ScenarioOutcome(scenario_id, "failed", "no queue list --limit 1")
+    if len(capped["items"]) != 1:
+        return ScenarioOutcome(
+            scenario_id, "failed", f"--limit 1 listed {len(capped['items'])} items"
+        )
+    if capped["count"]["value"] != whole["count"]["value"]:
+        return ScenarioOutcome(
+            scenario_id,
+            "failed",
+            f"--limit 1 changed the Queue Count from {whole['count']['value']}"
+            f" to {capped['count']['value']}",
+        )
+    if capped["count"]["value"] < len(issues):
+        return ScenarioOutcome(
+            scenario_id,
+            "failed",
+            f"the Queue Count {capped['count']['value']} misses eligible issues {list(issues)}",
+        )
+    return ScenarioOutcome(scenario_id, "passed")
+
+
+def scenario_queue_list_invalid_limit(ctx: SuiteContext) -> ScenarioOutcome:
+    """``--limit 0`` and ``--limit 101`` answer ``invalid_argument`` (spec 6.1)."""
+    scenario_id = "queue-list-invalid-limit"
+    gated = _require_capability(ctx, scenario_id, "queue")
+    if gated is not None:
+        return gated
+    for limit in ("0", "101"):
+        answered = _exec(scenario_id, [*QUEUE_ARGV, "--limit", limit], ctx)
+        if isinstance(answered, ScenarioOutcome):
+            return answered
+        problems = _check_error(answered.stdout, answered.exit_code, "invalid_argument")
+        if problems:
+            return ScenarioOutcome(scenario_id, "failed", f"--limit {limit}: {'; '.join(problems)}")
+    return ScenarioOutcome(scenario_id, "passed")
+
+
+def scenario_queue_list_offline(ctx: SuiteContext) -> ScenarioOutcome:
+    """``queue list`` with ``--offline`` answers ``unsupported`` (spec 6.1 and 12)."""
+    scenario_id = "queue-list-offline"
+    gated = _require_capability(ctx, scenario_id, "queue")
+    if gated is not None:
+        return gated
+    answered = _exec(scenario_id, ["--contract", "1", "--offline", "queue", "list"], ctx)
+    if isinstance(answered, ScenarioOutcome):
+        return answered
+    problems = _check_error(answered.stdout, answered.exit_code, "unsupported")
+    if problems:
+        return ScenarioOutcome(scenario_id, "failed", "; ".join(problems))
+    return ScenarioOutcome(scenario_id, "passed")
+
+
+def scenario_queue_list_unavailable(
+    ctx: SuiteContext, harness_cmd: Sequence[str]
+) -> ScenarioOutcome:
+    """An unreadable tracker answers ``unavailable`` with its reason, never a zero count.
+
+    ``set-tracker`` makes the tracker unreadable while an eligible issue
+    waits; every following read answers ``unavailable`` (exit 8, retryable)
+    with the reason the harness set, until ``set-tracker ok`` restores it.
+    """
+    scenario_id = "queue-list-unavailable"
+    gated = _require_capability(ctx, scenario_id, "queue")
+    if gated is not None:
+        return gated
+    settled = _settle(ctx, harness_cmd, scenario_id)
+    if settled is not None:
+        return settled
+    steer = _ensure_intake(ctx, scenario_id, "closed")
+    if steer is not None:
+        return steer
+    issues = (331,)
+    return _queue_cleanup(
+        ctx,
+        harness_cmd,
+        scenario_id,
+        issues,
+        _unavailable_checks(ctx, harness_cmd, issues),
+        reset_tracker=True,
+    )
+
+
+def _unavailable_checks(
+    ctx: SuiteContext, harness_cmd: Sequence[str], issues: Sequence[int]
+) -> ScenarioOutcome:
+    scenario_id = "queue-list-unavailable"
+    reason = "tracker_unreachable"
+    outcome = _set_issues(ctx, harness_cmd, scenario_id, issues, True)
+    if outcome is not None:
+        return outcome
+    _, outcome = _harness(
+        ctx, harness_cmd, scenario_id, "set-tracker", {"state": "unavailable", "reason": reason}
+    )
+    if outcome is not None:
+        return outcome
+    for read in ("first", "second"):
+        answered = _exec(scenario_id, list(QUEUE_ARGV), ctx)
+        if isinstance(answered, ScenarioOutcome):
+            return answered
+        problems = _check_error(answered.stdout, answered.exit_code, "unavailable")
+        if problems:
+            return ScenarioOutcome(
+                scenario_id,
+                "failed",
+                f"the {read} read of an unreadable tracker: {'; '.join(problems)}"
+                " (a zero count is never an answer for an unknown Queue Count)",
+            )
+        details = json.loads(answered.stdout)["error"].get("details")
+        if not isinstance(details, dict) or details.get("reason") != reason:
+            return ScenarioOutcome(
+                scenario_id, "failed", f"unavailable must carry reason {reason!r}, got {details!r}"
+            )
+    _, outcome = _harness(ctx, harness_cmd, scenario_id, "set-tracker", {"state": "ok"})
+    if outcome is not None:
+        return outcome
+    result, outcome = _read_queue(ctx, scenario_id)
+    if outcome is not None or result is None:
+        return outcome or ScenarioOutcome(scenario_id, "failed", "no queue list after recovery")
+    if not set(issues) <= set(_queued_numbers(result)):
+        return ScenarioOutcome(
+            scenario_id, "failed", "a readable tracker again must list the eligible issue"
+        )
+    return ScenarioOutcome(scenario_id, "passed")
+
+
+def scenario_queue_list_partial(ctx: SuiteContext, harness_cmd: Sequence[str]) -> ScenarioOutcome:
+    """A tracker read cut short answers ``complete: false`` with a lower bound (spec 7.7)."""
+    scenario_id = "queue-list-partial"
+    gated = _require_capability(ctx, scenario_id, "queue")
+    if gated is not None:
+        return gated
+    settled = _settle(ctx, harness_cmd, scenario_id)
+    if settled is not None:
+        return settled
+    steer = _ensure_intake(ctx, scenario_id, "closed")
+    if steer is not None:
+        return steer
+    issues = (341, 342, 343, 344)
+    return _queue_cleanup(
+        ctx,
+        harness_cmd,
+        scenario_id,
+        issues,
+        _partial_checks(ctx, harness_cmd, issues),
+        reset_tracker=True,
+    )
+
+
+def _partial_checks(
+    ctx: SuiteContext, harness_cmd: Sequence[str], issues: Sequence[int]
+) -> ScenarioOutcome:
+    scenario_id = "queue-list-partial"
+    outcome = _set_issues(ctx, harness_cmd, scenario_id, issues, True)
+    if outcome is not None:
+        return outcome
+    whole, outcome = _read_queue(ctx, scenario_id)
+    if outcome is not None or whole is None:
+        return outcome or ScenarioOutcome(scenario_id, "failed", "no whole queue list")
+    if whole["complete"] is not True:
+        return ScenarioOutcome(scenario_id, "failed", "a whole tracker read must be complete")
+    _, outcome = _harness(ctx, harness_cmd, scenario_id, "set-tracker", {"state": "partial"})
+    if outcome is not None:
+        return outcome
+    cut, outcome = _read_queue(ctx, scenario_id)
+    if outcome is not None or cut is None:
+        return outcome or ScenarioOutcome(scenario_id, "failed", "no partial queue list")
+    if cut["complete"] is not False:
+        return ScenarioOutcome(
+            scenario_id, "failed", "a tracker read cut short must answer complete: false"
+        )
+    if cut["count"]["value"] > whole["count"]["value"]:
+        return ScenarioOutcome(
+            scenario_id,
+            "failed",
+            f"a partial count {cut['count']['value']} must be a lower bound of"
+            f" {whole['count']['value']}",
+        )
+    _, outcome = _harness(ctx, harness_cmd, scenario_id, "set-tracker", {"state": "ok"})
+    if outcome is not None:
+        return outcome
+    restored, outcome = _read_queue(ctx, scenario_id)
+    if outcome is not None or restored is None:
+        return outcome or ScenarioOutcome(scenario_id, "failed", "no queue list after ok")
+    if restored["complete"] is not True:
+        return ScenarioOutcome(scenario_id, "failed", "set-tracker ok must restore whole reads")
+    return ScenarioOutcome(scenario_id, "passed")
+
+
 SCENARIOS: tuple[Scenario, ...] = (
     Scenario("identity", "online identity matches the harness setup"),
     Scenario("status", "online status validates and matches the harness setup"),
@@ -4580,6 +5045,19 @@ SCENARIOS: tuple[Scenario, ...] = (
         "offline-while-running",
         "offline read while the container runs is refused with instance_running",
     ),
+    Scenario("queue-list", "queue list counts eligible issues and excludes the claimed one"),
+    Scenario("queue-list-intake-closed", "closing Intake leaves the Queue Count unchanged"),
+    Scenario("queue-list-limit", "--limit caps the listed items but never the Queue Count"),
+    Scenario("queue-list-invalid-limit", "queue list --limit 0 and 101 answer invalid_argument"),
+    Scenario("queue-list-offline", "queue list with --offline answers unsupported"),
+    Scenario(
+        "queue-list-unavailable",
+        "an unreadable tracker answers unavailable with its reason, never a zero count",
+    ),
+    Scenario(
+        "queue-list-partial",
+        "a tracker read cut short answers complete: false with a lower-bound count",
+    ),
 )
 """Every scenario of this suite version, with stable identifiers."""
 
@@ -4609,6 +5087,12 @@ SECTION_14_COVERAGE: dict[str, tuple[str, ...]] = {
     "Offline Read while the container is running": ("offline-while-running",),
     "Publication effect pending at restart": ("publication-pending-recovery",),
     "Finalization fails at its boundary": ("recovery-retry", "recovery-release"),
+    "`queue list` while an Attempt holds a Claim or Intake is closed": (
+        "queue-list",
+        "queue-list-intake-closed",
+    ),
+    "Tracker unreadable during `queue list`": ("queue-list-unavailable",),
+    "Tracker read cut short": ("queue-list-partial",),
 }
 """Which scenarios cover each row of spec section 14, keyed by the row's first cell.
 
@@ -4635,6 +5119,15 @@ OPERATION_COVERAGE: dict[str, tuple[str, ...]] = {
     "recovery retry <attempt-id>": ("recovery-retry",),
     "recovery release <attempt-id> --saved-at <location>": ("recovery-release",),
     "errors reset": ("errors-reset",),
+    "queue list [--limit N]": (
+        "queue-list",
+        "queue-list-intake-closed",
+        "queue-list-limit",
+        "queue-list-invalid-limit",
+        "queue-list-offline",
+        "queue-list-unavailable",
+        "queue-list-partial",
+    ),
 }
 """Which scenarios exercise each operation of spec section 6, keyed by its table cell.
 
@@ -4687,6 +5180,13 @@ def run_all(ctx: SuiteContext, harness_cmd: Sequence[str]) -> list[ScenarioOutco
         scenario_errors_reset(ctx, harness_cmd),
         scenario_offline_reads(ctx, harness_cmd),
         scenario_offline_while_running(ctx, harness_cmd),
+        scenario_queue_list(ctx, harness_cmd),
+        scenario_queue_list_intake_closed(ctx, harness_cmd),
+        scenario_queue_list_limit(ctx, harness_cmd),
+        scenario_queue_list_invalid_limit(ctx),
+        scenario_queue_list_offline(ctx),
+        scenario_queue_list_unavailable(ctx, harness_cmd),
+        scenario_queue_list_partial(ctx, harness_cmd),
     ]
 
 

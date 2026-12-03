@@ -63,6 +63,9 @@ ATTEMPTS_SHOW_TIMEOUT = 15.0
 ATTEMPTS_EXPORT_TIMEOUT = 30.0
 """Default consumer progress timeout for ``attempts export`` (spec section 3.3)."""
 
+QUEUE_LIST_TIMEOUT = 30.0
+"""Default consumer timeout for ``queue list`` (spec section 3.3, since 1.3)."""
+
 MAX_MUTATION_ATTEMPTS = 3
 """Bounded retries for one ambiguous mutation call (spec section 8.4)."""
 
@@ -101,9 +104,10 @@ def timeout_for(operation: str, override: float | None = None) -> float:
     """Return the consumer default timeout for one operation class (spec section 3.3).
 
     ``override`` wins when positive; otherwise reads carry 10 s, mutations and
-    ``attempts list``/``attempts show`` carry 15 s, and ``attempts export``
-    carries a 30 s progress bound. An unrecognized operation is treated as a
-    mutation (the only caller is the mutation retry path), so it carries 15 s:
+    ``attempts list``/``attempts show`` carry 15 s, ``queue list`` carries
+    30 s, and ``attempts export`` carries a 30 s progress bound. An
+    unrecognized operation is treated as a mutation (the only caller is the
+    mutation retry path), so it carries 15 s:
     a too-short timeout would manufacture ambiguous outcomes (spec §8.4).
     """
     if override is not None and override > 0:
@@ -114,6 +118,8 @@ def timeout_for(operation: str, override: float | None = None) -> float:
         return ATTEMPTS_LIST_TIMEOUT
     if operation in ("attempts-export", "attempts_export"):
         return ATTEMPTS_EXPORT_TIMEOUT
+    if operation in ("queue-list", "queue_list"):
+        return QUEUE_LIST_TIMEOUT
     return MUTATION_TIMEOUT
 
 
@@ -270,14 +276,18 @@ def invoke_mutation_with_retry(
     raise AssertionError("unreachable mutation retry loop")  # pragma: no cover
 
 
-def ensure_mutation_allowed(identity: dict[str, Any], capability: str | None) -> None:
-    """Refuse a mutation locally when the identity forbids it (spec section 5).
+def ensure_mutation_allowed(
+    identity: dict[str, Any], capability: str | None, *, what: str = "mutation"
+) -> None:
+    """Refuse an operation locally when the identity forbids it (spec section 5).
 
     ``identity`` is the ``result`` of an ``ok:true`` identity reply. Raises
     :class:`ClientError` without touching the instance further when the
     reported contract major is not ours (``client.contract_mismatch``) or when
     the required capability is not advertised
-    (``client.unsupported_capability``).
+    (``client.unsupported_capability``). Every mutation goes through it, and
+    so does a capability-gated read such as ``queue list``; ``what`` names the
+    refused call in the message.
     """
     contract = identity.get("contract")
     major = contract.get("major") if isinstance(contract, dict) else None
@@ -292,7 +302,7 @@ def ensure_mutation_allowed(identity: dict[str, Any], capability: str | None) ->
         if capability not in advertised:
             raise ClientError(
                 "client.unsupported_capability",
-                f"instance does not advertise {capability!r}; refusing the mutation",
+                f"instance does not advertise {capability!r}; refusing the {what}",
             )
 
 
@@ -389,16 +399,20 @@ class DuplicateInstanceError(ClientError):
 
 
 class InstanceStoppedError(ClientError):
-    """A mutation was addressed to a stopped instance.
+    """An online-only call was addressed to a stopped instance.
 
     Mutations are never sent to a stopped instance (spec section 12); the
-    caller should read it offline instead.
+    caller should read it offline instead. ``queue list`` is not available
+    offline either (spec section 6.1), so it is refused the same way;
+    ``message`` replaces the default text for such a call.
     """
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, message: str | None = None) -> None:
         super().__init__(
             "client.instance_stopped",
-            f"instance {name!r} is stopped; mutations are never sent to a stopped instance",
+            message
+            if message is not None
+            else f"instance {name!r} is stopped; mutations are never sent to a stopped instance",
         )
         self.name = name
 

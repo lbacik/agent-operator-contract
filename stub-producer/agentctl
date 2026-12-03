@@ -2,7 +2,9 @@
 """Stub producer ``agentctl``: a minimal, test-only engine (never published).
 
 Serves ``identity``, ``status``, ``command`` and ``attempts list`` / ``attempts
-show`` / ``attempts export`` (a minimal tar stream) plus the core mutations
+show`` / ``attempts export`` (a minimal tar stream), the optional ``queue list``
+read from its fake tracker (the harness ``set-issue`` and ``set-tracker``
+verbs steer it), plus the core mutations
 ``stop`` and ``resume`` (a ``stop --after`` plan and a one-shot ``next issue``
 priority) and the optional ``handoff now``, ``recovery retry``,
 ``recovery release`` and ``errors reset`` with durable Intake, Claims and
@@ -65,6 +67,15 @@ NATIVE_OUTCOMES = ("complete", "incomplete", "infrastructure_error", "no_changes
 
 NATIVE_PHASES = ("claimed", "setup", "model_running", "pushing", "publishing")
 """Native phases the stub Attempt passes through (displayed as-is)."""
+
+QUEUE_LANE = "select"
+"""The stub's only way to a Claim: plain selection of an eligible issue (``lane``)."""
+
+QUEUE_LIST_DEFAULT_LIMIT = 100
+"""``queue list`` lists at most this many items without ``--limit`` (spec section 6.1)."""
+
+TRACKER_STATES = ("ok", "unavailable", "partial")
+"""How the fake tracker answers ``queue list``, set by the harness ``set-tracker``."""
 
 
 def _utc_now() -> str:
@@ -152,6 +163,7 @@ def _fresh_state() -> dict[str, Any]:
         "defer_armed": False,
         "fail_finalization_armed": False,
         "error_guard": False,
+        "tracker": {"state": "ok"},
         "attempt_counter": 0,
         "process_started_at": _utc_now(),
     }
@@ -227,6 +239,9 @@ def _load_state() -> tuple[dict[str, Any], str | None]:
         state["fail_finalization_armed"] = doc["fail_finalization_armed"]
     if type(doc.get("error_guard")) is bool:
         state["error_guard"] = doc["error_guard"]
+    tracker = doc.get("tracker")
+    if isinstance(tracker, dict) and tracker.get("state") in TRACKER_STATES:
+        state["tracker"] = tracker
     if type(doc.get("attempt_counter")) is int and doc["attempt_counter"] >= 0:
         state["attempt_counter"] = doc["attempt_counter"]
     if isinstance(doc.get("process_started_at"), str):
@@ -1611,6 +1626,81 @@ def _do_attempts_list(state: dict[str, Any], arguments: dict[str, Any]) -> int:
     return 0
 
 
+def _queue_numbers(state: dict[str, Any]) -> list[int]:
+    """Issue numbers the stub would claim, in its Claim order (spec section 7.7).
+
+    Each eligible issue counts on its own eligibility: Intake, the
+    ``next issue`` priority, a Retained Attempt, the error guard and a Halt
+    never change the set. Only the issue held by the active or the Retained
+    Attempt is left out. A pending priority comes first, as the engine would
+    claim it first; the rest follow in ascending order.
+    """
+    issues = state.get("issues")
+    if not isinstance(issues, dict):
+        return []
+    held = None
+    active = state.get("active_attempt")
+    if isinstance(active, dict) and type(active.get("issue_number")) is int:
+        held = int(active["issue_number"])
+    numbers = sorted(
+        int(key)
+        for key, entry in issues.items()
+        if key.isdigit()
+        and int(key) >= 1
+        and int(key) != held
+        and isinstance(entry, dict)
+        and entry.get("eligible") is True
+    )
+    priority = state.get("priority")
+    first = priority.get("issue") if isinstance(priority, dict) else None
+    if type(first) is int and first in numbers:
+        numbers.remove(first)
+        numbers.insert(0, first)
+    return numbers
+
+
+def _do_queue_list(state: dict[str, Any], arguments: dict[str, Any]) -> int:
+    """Serve ``queue list`` from the fake tracker without side effects.
+
+    Nothing is locked, ticked or written. ``set-tracker`` makes the tracker
+    unreadable (``unavailable`` with its reason, never a zero count) or cuts
+    the read short: a ``partial`` read sees the first half of the queue
+    (rounded up) and answers ``complete: false``.
+    """
+    tracker = state.get("tracker")
+    tracker_state = tracker.get("state") if isinstance(tracker, dict) else "ok"
+    if tracker_state == "unavailable":
+        assert isinstance(tracker, dict)
+        reason = tracker.get("reason")
+        if not isinstance(reason, str) or not reason:
+            reason = "tracker_unreachable"
+        text, exit_code = shared.render_error(
+            "unavailable", "the fake tracker could not be read", details={"reason": reason}
+        )
+        sys.stdout.write(text)
+        return exit_code
+    numbers = _queue_numbers(state)
+    complete = tracker_state != "partial"
+    if not complete:
+        numbers = numbers[: (len(numbers) + 1) // 2]
+    limit = int(arguments.get("limit", QUEUE_LIST_DEFAULT_LIMIT))
+    repository = _repository()
+    count: dict[str, Any] = {"value": len(numbers), "unit": "count", "basis": "measured"}
+    if not complete:
+        count["reason"] = "the tracker read was cut short; a lower bound"
+    result = {
+        "complete": complete,
+        "count": count,
+        "items": [
+            {"kind": "issue", "lane": QUEUE_LANE, "number": number, "repository": repository}
+            for number in numbers[:limit]
+        ],
+        "observed_at": _utc_now(),
+    }
+    sys.stdout.write(shared.render_success(result))
+    return 0
+
+
 def _read_archive_bytes(attempt_id: str, filename: str) -> bytes | None:
     """Read one archive file from the state volume, or None without a volume."""
     base = _archives_dir()
@@ -1923,6 +2013,8 @@ def main(argv: list[str]) -> int:
         return _do_attempts_show(state, attempt_id, parsed.offline)
     if parsed.operation == "attempts-export":
         return _do_attempts_export(state, parsed.arguments, parsed.offline)
+    if parsed.operation == "queue-list":
+        return _do_queue_list(state, parsed.arguments)
     if parsed.operation in (
         "stop",
         "resume",
@@ -1937,7 +2029,7 @@ def main(argv: list[str]) -> int:
     text, exit_code = shared.render_error(
         "internal",
         "stub producer implements identity, status, command, attempts list/show/export, "
-        "stop, resume, next issue, handoff, recovery retry/release and errors reset "
+        "queue list, stop, resume, next issue, handoff, recovery retry/release and errors reset "
         f"only (got {parsed.operation})",
         details={"stored": False},
         request_id=parsed.request_id,
