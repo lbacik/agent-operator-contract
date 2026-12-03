@@ -47,7 +47,7 @@ A consumer passes the consumer suite when it classifies every fixture as `index.
 | Capability mutations | `stop-after-accepted`, `next-issue-accepted`, `handoff-accepted`, `handoff-completed`, `handoff-rejected`, `recovery-retry-completed`, `recovery-retry-not-found`, `recovery-retry-rejected`, `recovery-release-completed`, `recovery-release-not-found`, `recovery-release-rejected`, `errors-reset-completed`, `errors-reset-rejected` |
 | Attempt Archives | `attempts-list`, `attempts-list-paged`, `attempts-show-sealed`, `attempts-show-unsealed`, `attempts-not-found`, `attempts-export-not-found`, plus `attempts-show-tool-calls` for a contract 1.2 manifest (tool calls paired with their results by `call_id`, model outputs, a Sub-agent conversation, an interrupted call) |
 | Offline Read | `offline-status-halted`, `offline-identity-running` (`rejected` / `instance_running`) |
-| Queue (since 1.3) | `queue-list` (the whole queue), `queue-list-truncated` (`--limit` caps `items`, not `count`), `queue-list-incomplete` (`complete: false`), `queue-list-unavailable` (exit 8, `unavailable` with `details.reason`), `queue-list-offline` and `queue-list-unsupported` (`unsupported`) |
+| Queue (since 1.3) | `queue-list` (a whole read), `queue-list-truncated` (`--limit` caps `items`, not `count`), `queue-list-incomplete` (`complete: false`), `queue-list-unavailable` (exit 8, `unavailable` with `details.reason`), `queue-list-offline` and `queue-list-unsupported` (`unsupported`) |
 | Rejections | `rejected`, `repository-mismatch`, `payload-mismatch`, `invalid-argument`, `invalid-argument-after-0`, `usage`, `internal-not-stored` |
 | Unsupported and version | `unsupported`, `contract-mismatch` |
 | Ambiguous outcomes | `agent-unreachable`, `internal` |

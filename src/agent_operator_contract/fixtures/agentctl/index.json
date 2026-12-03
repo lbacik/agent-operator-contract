@@ -237,7 +237,7 @@
     },
     "queue-list": {
       "classification": "success",
-      "note": "Exit 0, ok:true with the whole queue: three items, count 3, complete."
+      "note": "Exit 0, ok:true with a whole read: three items, count 3, complete."
     },
     "queue-list-incomplete": {
       "classification": "success",
@@ -257,7 +257,7 @@
     },
     "queue-list-unsupported": {
       "classification": "unsupported",
-      "note": "Exit 3, unsupported: the instance does not advertise the queue capability."
+      "note": "Exit 3, unsupported: the instance does not advertise the `queue` capability."
     }
   }
 }

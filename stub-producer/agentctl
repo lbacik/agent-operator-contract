@@ -1664,7 +1664,7 @@ def _do_queue_list(state: dict[str, Any], arguments: dict[str, Any]) -> int:
 
     Nothing is locked, ticked or written. ``set-tracker`` makes the tracker
     unreadable (``unavailable`` with its reason, never a zero count) or cuts
-    the read short: a ``partial`` read sees the first half of the queue
+    the read short: a ``partial`` read sees the first half of the eligible issues
     (rounded up) and answers ``complete: false``.
     """
     tracker = state.get("tracker")

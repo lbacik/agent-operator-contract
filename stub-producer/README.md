@@ -40,7 +40,7 @@ them. It is built as a Docker image in CI and never published.
   `recovery retry` or `recovery release` clears) and, since harness protocol
   1.2, `set-tracker` in all three states: `unavailable` makes `queue list`
   answer `unavailable` with the given reason, `partial` makes it see the
-  first half of the queue (rounded up) and answer `complete: false`, and `ok`
+  first half of the eligible issues (rounded up) and answer `complete: false`, and `ok`
   restores whole reads. State mutations run
   inside the container over `docker exec`, so the stub engine honors holds,
   crashes, Halts, deferred publication and Retained Attempts across

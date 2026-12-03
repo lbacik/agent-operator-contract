@@ -4641,12 +4641,13 @@ def _queue_list_checks(
             scenario_id, "failed", f"eligible issues {missing} are not listed: {listed}"
         )
     count = result["count"]["value"]
-    if result["complete"] is True and count != len(result["items"]):
+    expected = min(count, documents.QUEUE_LIST_MAX_ITEMS)
+    if result["complete"] is True and len(result["items"]) != expected:
         return ScenarioOutcome(
             scenario_id,
             "failed",
-            f"a whole read under the default limit lists every counted item:"
-            f" count {count}, {len(result['items'])} items",
+            f"a whole read under the default limit lists every counted item up to"
+            f" {documents.QUEUE_LIST_MAX_ITEMS}: count {count}, {len(result['items'])} items",
         )
     return ScenarioOutcome(scenario_id, "passed")
 
@@ -4710,7 +4711,7 @@ def _intake_closed_checks(
 def scenario_queue_list_limit(ctx: SuiteContext, harness_cmd: Sequence[str]) -> ScenarioOutcome:
     """``--limit`` caps ``items`` but never ``count`` (spec 7.7).
 
-    Intake is closed first so no Claim changes the queue between the reads.
+    Intake is closed first so no Claim changes the listed items between the reads.
     """
     scenario_id = "queue-list-limit"
     gated = _require_capability(ctx, scenario_id, "queue")
@@ -4897,7 +4898,7 @@ def _partial_checks(
         return outcome
     whole, outcome = _read_queue(ctx, scenario_id)
     if outcome is not None or whole is None:
-        return outcome or ScenarioOutcome(scenario_id, "failed", "no whole queue list")
+        return outcome or ScenarioOutcome(scenario_id, "failed", "no whole read of queue list")
     if whole["complete"] is not True:
         return ScenarioOutcome(scenario_id, "failed", "a whole tracker read must be complete")
     _, outcome = _harness(ctx, harness_cmd, scenario_id, "set-tracker", {"state": "partial"})
