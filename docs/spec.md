@@ -701,7 +701,8 @@ These notes record how each engine's native concepts map onto the contract. Each
 - No coding-agent figure is `not_applicable`.
 - coding-agent reports `turns` from the release that closes lbacik/coding-agent#633; earlier releases report it as `not_applicable`.
 - Attempt Archive: under 1.1 it has no `tool_call`, `tool_result` or `model_output` artifacts; tool calls are inline in `transcript.jsonl`, whose record shape is backend-defined (read at `855dca3`). Its 1.2 producer archives each Tool Invocation from the transcript as a `tool_call` and a `tool_result` artifact with `at`, `call_id`, `tool`, `origin` and `conversation`, so a consumer needs no transcript parsing to show one call.
-- Advertises `stop-after` and `next-issue` only. It does not advertise `pool`, although its Claim Comment, which keeps Claims exclusive across its Workers on one login, meets the §5.1 `pool` definition. `handoff now`, recovery commands and `errors reset` answer `unsupported`.
+- Advertises `stop-after`, `next-issue` (only on a Worker whose Workflow input is an issue, not a pull request) and `pool`. Its Claim Comment, which keeps Claims exclusive across its Workers whatever the Workflow, even on one login, is how it meets the §5.1 `pool` definition. `handoff now`, recovery commands and `errors reset` answer `unsupported`.
+- coding-agent advertises `pool` from the release that closes lbacik/coding-agent#787; earlier releases do not advertise it.
 - Its tracker-visible Claim is the assignee plus the Claim Comment.
 - There is no legacy grammar: without `--contract`, `agentctl` answers `usage`.
 
