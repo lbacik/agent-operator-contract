@@ -4,7 +4,8 @@
 Serves ``identity``, ``status``, ``command`` and ``attempts list`` / ``attempts
 show`` / ``attempts export`` (a minimal tar stream), the optional ``queue list``
 read from its fake tracker (the harness ``set-issue`` and ``set-tracker``
-verbs steer it), plus the core mutations
+verbs steer it), also through a Probe of the stopped container
+(``--probe``), plus the core mutations
 ``stop`` and ``resume`` (a ``stop --after`` plan and a one-shot ``next issue``
 priority) and the optional ``handoff now``, ``recovery retry``,
 ``recovery release`` and ``errors reset`` with durable Intake, Claims and
@@ -76,6 +77,15 @@ QUEUE_LIST_DEFAULT_LIMIT = 100
 
 TRACKER_STATES = ("ok", "unavailable", "partial")
 """How the fake tracker answers ``queue list``, set by the harness ``set-tracker``."""
+
+PROBE_REQUIRED_VARIABLE = "CONTRACT_REPOSITORY"
+"""The variable a Probe needs from the stopped container's environment.
+
+It stands in for a real engine's tracker credentials: the harness sets it on
+the container, so a Probe that does not carry the container's environment
+(spec section 3.4) cannot read the fake tracker and answers ``unavailable``
+with ``credentials_missing``.
+"""
 
 
 def _utc_now() -> str:
@@ -1701,6 +1711,34 @@ def _do_queue_list(state: dict[str, Any], arguments: dict[str, Any]) -> int:
     return 0
 
 
+def _run_probe(parsed: shared.ParsedCall) -> int:
+    """Serve ``queue list`` in Probe mode (spec section 12.2).
+
+    The shared parser already refused every other operation, an unadvertised
+    ``queue`` and a bad ``--limit``. The stub takes no lock, ticks nothing and
+    writes nothing; the original command arguments after ``--`` carry nothing
+    it needs. A live engine on the volume is ``instance_running``.
+    """
+    if _live_holder_present():
+        text, exit_code = shared.render_error(
+            "rejected",
+            "a live engine holds the volume; refusing the probe",
+            details={"reason": "instance_running"},
+        )
+        sys.stdout.write(text)
+        return exit_code
+    if not os.environ.get(PROBE_REQUIRED_VARIABLE):
+        text, exit_code = shared.render_error(
+            "unavailable",
+            "the probe has no tracker configuration in its environment",
+            details={"reason": "credentials_missing"},
+        )
+        sys.stdout.write(text)
+        return exit_code
+    state, _ = _load_state()
+    return _do_queue_list(state, parsed.arguments)
+
+
 def _read_archive_bytes(attempt_id: str, filename: str) -> bytes | None:
     """Read one archive file from the state volume, or None without a volume."""
     base = _archives_dir()
@@ -1979,6 +2017,8 @@ def main(argv: list[str]) -> int:
         )
         sys.stdout.write(text)
         return exit_code
+    if parsed.probe:
+        return _run_probe(parsed)
     if parsed.offline and _live_holder_present():
         text, exit_code = shared.render_error(
             "rejected",

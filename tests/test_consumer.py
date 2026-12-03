@@ -2482,17 +2482,413 @@ def test_queue_refused_before_queue_list_when_capability_missing(
     assert _exec_argvs(_recorded(consumer_env)) == [IDENTITY_ARGV]
 
 
-def test_queue_of_a_stopped_instance_is_refused_with_no_agentctl(
-    consumer_env: dict[str, Any],
-) -> None:
-    """``queue list`` reads a running instance only: no exec, no Offline Read."""
-    completed = _run_agentfleet(["queue", "web-2", "--json"], consumer_env["env"])
+PROBE_SECRET = "s3cr3t-tracker-token"
+"""A tracker credential in the stopped container's environment: never in argv."""
 
-    table = documents.client_table()
-    assert completed.returncode == int(table["client.instance_stopped"]["exit_code"])
-    doc = json.loads(completed.stdout.decode("utf-8"))
-    assert documents.validate_client_envelope(doc) == []
-    assert doc["error"]["code"] == "client.instance_stopped"
+PROBE_FLEET = {
+    "containers": [
+        {
+            "id": "f" * 64,
+            "name": "sleeper",
+            "backend": "coding-agent",
+            "contract": "1",
+            "exec_user": "agent",
+            "state": "exited",
+            "image": "sha256:probe-image",
+            "volumes": [{"name": "sleeper-data", "path": "/data"}],
+            "binds": [{"source": "/host/cfg", "path": "/cfg"}],
+            "networks": ["tracker-net", "bridge"],
+            "env": [
+                "PATH=/usr/local/bin:/usr/bin",
+                f"GITHUB_TOKEN={PROBE_SECRET}",
+                "TARGET_REPOSITORY=example-owner/example-repo",
+            ],
+            "cmd": ["agent", "worker"],
+        }
+    ]
+}
+
+PROBE_QUEUE_ARGV = ["--contract", "1", "--probe", "queue", "list", "--", "agent", "worker"]
+OFFLINE_IDENTITY_ARGV = ["--contract", "1", "--offline", "identity"]
+
+
+def _offline_identity(capabilities: list[str]) -> dict[str, Any]:
+    """An Offline Read ``identity`` recording advertising ``capabilities``."""
+    recording = _identity_with_capabilities(capabilities)
+    envelope = json.loads(recording["stdout"])
+    envelope["result"] = {**envelope["result"], "mode": "offline", "process_started_at": None}
+    stdout = json.dumps(envelope, sort_keys=True, separators=(",", ":")) + "\n"
+    return {**recording, "argv": OFFLINE_IDENTITY_ARGV, "stdout": stdout}
+
+
+def _probe_env(
+    consumer_env: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    names: list[str],
+    extra: dict[str, Any] | None = None,
+    fleet: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """Fixtures as ``_fixture_env``, served for the stopped ``sleeper`` instance."""
+    env = _fixture_env(consumer_env, tmp_path, monkeypatch, names, extra)
+    fleet_file = tmp_path / "probe-fleet.json"
+    fleet_file.write_text(json.dumps(fleet or PROBE_FLEET), encoding="utf-8")
+    monkeypatch.setenv("FAKE_DOCKER_FLEET", str(fleet_file))
+    env["FAKE_DOCKER_FLEET"] = str(fleet_file)
+    return env
+
+
+def _inspect_entry(**overrides: Any) -> dict[str, Any]:
+    """A ``docker inspect`` entry of a stopped Managed Instance."""
+    entry: dict[str, Any] = {
+        "Id": "f" * 64,
+        "Image": "sha256:probe-image",
+        "Config": {
+            "Env": [
+                "PATH=/usr/local/bin:/usr/bin",
+                "HOME=/home/agent",
+                "DOCKER_HOST=unix:///run/sandbox.sock",
+                "LD_PRELOAD=/opt/sandbox/hook.so",
+                "DYLD_INSERT_LIBRARIES=/opt/sandbox/hook.dylib",
+                f"GITHUB_TOKEN={PROBE_SECRET}",
+                "EMPTY=",
+                "NO_EQUALS_SIGN",
+                "MODE=first",
+                "MODE=second",
+            ],
+            "Cmd": ["agent", "worker", "--repo", "example-owner/example-repo"],
+            "Labels": {},
+        },
+        "NetworkSettings": {"Networks": {"bridge": {}, "tracker-net": {}}},
+        "HostConfig": {"NetworkMode": "tracker-net"},
+        "Mounts": [
+            {"Type": "volume", "Name": "sleeper-data", "Destination": "/data"},
+            {"Type": "bind", "Source": "/host/cfg", "Destination": "/cfg"},
+            {"Type": "tmpfs", "Destination": "/tmp"},
+        ],
+        "State": {"Status": "exited", "Running": False},
+    }
+    entry.update(overrides)
+    return entry
+
+
+def test_probe_target_reads_every_value_from_docker_inspect() -> None:
+    """Image, mounts, networks, environment and ``Config.Cmd`` (spec section 3.4)."""
+    target = client.probe_target_from_inspect(_inspect_entry(), name="sleeper", exec_user="agent")
+
+    assert target.image == "sha256:probe-image"
+    assert target.exec_user == "agent"
+    assert target.mounts == (
+        client.VolumeMount("volume", "sleeper-data", "/data"),
+        client.VolumeMount("bind", "/host/cfg", "/cfg"),
+    )
+    assert target.networks == ("bridge", "tracker-net")
+    assert target.command == ("agent", "worker", "--repo", "example-owner/example-repo")
+    # Names the Docker CLI reads itself stay out, so the Probe cannot redirect it;
+    # the last value of a repeated name wins, and an empty value is a value.
+    assert target.environment == (
+        ("GITHUB_TOKEN", PROBE_SECRET),
+        ("EMPTY", ""),
+        ("MODE", "second"),
+    )
+
+
+def test_probe_target_falls_back_to_the_network_mode_and_no_command() -> None:
+    entry = _inspect_entry(
+        NetworkSettings={"Networks": {}},
+        HostConfig={"NetworkMode": "host"},
+        Config={"Env": None, "Cmd": None},
+    )
+
+    target = client.probe_target_from_inspect(entry, name="sleeper", exec_user="agent")
+
+    assert target.networks == ("host",)
+    assert target.environment == ()
+    assert target.command == ()
+
+
+def test_probe_target_never_shows_an_environment_value() -> None:
+    target = client.probe_target_from_inspect(_inspect_entry(), name="sleeper", exec_user="agent")
+
+    assert PROBE_SECRET not in repr(target)
+    assert PROBE_SECRET not in str(target)
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        {"Status": "running", "Running": True},
+        {"Status": "paused", "Running": True, "Paused": True},
+        {"Status": "restarting", "Running": False},
+        {"Status": "removing", "Running": False},
+        {"Status": "something-new"},
+        {},
+        None,
+    ],
+)
+def test_probe_target_refuses_a_running_or_unknown_container(state: Any) -> None:
+    """A Probe never runs beside a live or maybe-live engine (spec section 12.2)."""
+    entry = _inspect_entry(State=state)
+
+    with pytest.raises(client.InstanceRunningError) as exc_info:
+        client.probe_target_from_inspect(entry, name="sleeper", exec_user="agent")
+
+    assert exc_info.value.code == "client.instance_running"
+    assert "Probe" in exc_info.value.message
+    built = client.probe_target_from_inspect(
+        entry, name="sleeper", exec_user="agent", allow_running=True
+    )
+    assert built.image == "sha256:probe-image"
+
+
+@pytest.mark.parametrize("status", ["exited", "created", "dead"])
+def test_probe_target_accepts_a_stopped_container(status: str) -> None:
+    entry = _inspect_entry(State={"Status": status, "Running": False})
+
+    target = client.probe_target_from_inspect(entry, name="sleeper", exec_user="agent")
+
+    assert target.image == "sha256:probe-image"
+
+
+def test_probe_target_needs_an_image() -> None:
+    with pytest.raises(client.DockerUnavailableError):
+        client.probe_target_from_inspect(
+            _inspect_entry(Image=""), name="sleeper", exec_user="agent"
+        )
+
+
+def test_probe_docker_argv_pins_the_spec_shape_with_no_environment_value() -> None:
+    target = client.probe_target_from_inspect(_inspect_entry(), name="sleeper", exec_user="agent")
+
+    argv = client.probe_docker_argv(target, ["queue", "list", "--limit", "5"])
+
+    assert argv == [
+        "run",
+        "--rm",
+        "--user",
+        "agent",
+        "--network",
+        "bridge",
+        "--network",
+        "tracker-net",
+        "-e",
+        "GITHUB_TOKEN",
+        "-e",
+        "EMPTY",
+        "-e",
+        "MODE",
+        "--mount",
+        "type=volume,src=sleeper-data,dst=/data,readonly",
+        "--mount",
+        "type=bind,src=/host/cfg,dst=/cfg,readonly",
+        "--entrypoint",
+        "/usr/local/bin/agentctl",
+        "sha256:probe-image",
+        "--contract",
+        "1",
+        "--probe",
+        "queue",
+        "list",
+        "--limit",
+        "5",
+        "--",
+        "agent",
+        "worker",
+        "--repo",
+        "example-owner/example-repo",
+    ]
+    assert not any(PROBE_SECRET in arg or "second" in arg for arg in argv)
+    assert not {"-t", "-i", "--tty"} & set(argv)
+
+
+def test_probe_environment_adds_the_container_values_to_the_docker_process() -> None:
+    target = client.probe_target_from_inspect(_inspect_entry(), name="sleeper", exec_user="agent")
+
+    env = client.probe_environment(target, {"PATH": "/host/bin", "MODE": "host", "HOME": "/me"})
+
+    assert env == {
+        "PATH": "/host/bin",
+        "HOME": "/me",
+        "MODE": "second",
+        "GITHUB_TOKEN": PROBE_SECRET,
+        "EMPTY": "",
+    }
+
+
+def test_invoke_probe_passes_values_only_in_the_child_environment(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fake ``docker`` reads each ``-e NAME`` from its own environment (spec 13)."""
+    _probe_env(consumer_env, tmp_path, monkeypatch, ["queue-list-probe"])
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    fleet = client.discover(str(FAKE_DOCKER))
+    instance = client.resolve(fleet, "sleeper")
+
+    target = client.inspect_probe_target(str(FAKE_DOCKER), instance)
+    result = client.invoke_probe(str(FAKE_DOCKER), target, ["queue", "list"])
+
+    assert client.interpret(result)["ok"] is True
+    runs = [entry for entry in _recorded(consumer_env) if entry["argv"][0] == "run"]
+    assert len(runs) == 1
+    assert not any(PROBE_SECRET in arg for arg in runs[0]["argv"])
+    assert runs[0]["env"] == {
+        "GITHUB_TOKEN": PROBE_SECRET,
+        "TARGET_REPOSITORY": "example-owner/example-repo",
+    }
+    assert "GITHUB_TOKEN" not in os.environ
+
+
+def test_inspect_probe_target_refuses_a_container_that_runs_again(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Discovery saw it stopped; the fresh ``docker inspect`` decides (spec 12.2)."""
+    _probe_env(consumer_env, tmp_path, monkeypatch, [])
+    fleet = client.discover(str(FAKE_DOCKER))
+    instance = client.resolve(fleet, "sleeper")
+    running = json.loads(json.dumps(PROBE_FLEET))
+    running["containers"][0]["state"] = "running"
+    Path(os.environ["FAKE_DOCKER_FLEET"]).write_text(json.dumps(running), encoding="utf-8")
+
+    with pytest.raises(client.InstanceRunningError):
+        client.inspect_probe_target(str(FAKE_DOCKER), instance)
+
+    assert not any(entry["argv"][0] == "run" for entry in _recorded(consumer_env))
+
+
+def test_queue_of_a_stopped_instance_reads_identity_offline_then_probes(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``agentfleet queue <stopped>`` prints the Queue Count read through a Probe."""
+    env = _probe_env(
+        consumer_env,
+        tmp_path,
+        monkeypatch,
+        ["queue-list-probe"],
+        {"offline-identity": _offline_identity(["queue"])},
+    )
+    env.pop("GITHUB_TOKEN", None)
+    completed = _run_agentfleet(["queue", "sleeper"], env)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.decode("utf-8").splitlines()[0] == "queue_count: 2 count (measured)"
     recorded = _recorded(consumer_env)
     assert _exec_argvs(recorded) == []
-    assert _run_argvs(recorded) == []
+    runs = _run_argvs(recorded)
+    assert [_agentctl_argvs_of_run(run) for run in runs] == [
+        OFFLINE_IDENTITY_ARGV,
+        PROBE_QUEUE_ARGV,
+    ]
+    assert runs[0][runs[0].index("--network") + 1] == "none"
+    assert not any(PROBE_SECRET in arg for run in runs for arg in run)
+
+
+def test_queue_of_a_stopped_instance_passes_the_limit_to_the_probe(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probe_limited = {
+        **documents.load_fixture("queue-list-probe"),
+        "argv": [
+            "--contract",
+            "1",
+            "--probe",
+            "queue",
+            "list",
+            "--limit",
+            "1",
+            "--",
+            "agent",
+            "worker",
+        ],
+    }
+    env = _probe_env(
+        consumer_env,
+        tmp_path,
+        monkeypatch,
+        [],
+        {"offline-identity": _offline_identity(["queue"]), "probe-limited": probe_limited},
+    )
+    completed = _run_agentfleet(["queue", "sleeper", "--limit", "1", "--json"], env)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.decode("utf-8") == probe_limited["stdout"]
+
+
+def test_queue_of_a_stopped_instance_without_queue_is_refused_before_any_probe(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = _probe_env(
+        consumer_env,
+        tmp_path,
+        monkeypatch,
+        ["queue-list-probe"],
+        {"offline-identity": _offline_identity(["next-issue", "stop-after"])},
+    )
+    completed = _run_agentfleet(["queue", "sleeper", "--json"], env)
+
+    table = documents.client_table()
+    assert completed.returncode == int(table["client.unsupported_capability"]["exit_code"])
+    doc = json.loads(completed.stdout.decode("utf-8"))
+    assert documents.validate_client_envelope(doc) == []
+    assert doc["error"]["code"] == "client.unsupported_capability"
+    runs = _run_argvs(_recorded(consumer_env))
+    assert [_agentctl_argvs_of_run(run) for run in runs] == [OFFLINE_IDENTITY_ARGV]
+
+
+def test_queue_of_a_stopped_instance_relays_a_refused_offline_identity(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A producer that finds a live engine answers ``instance_running``: no Probe."""
+    env = _probe_env(
+        consumer_env,
+        tmp_path,
+        monkeypatch,
+        ["offline-identity-running", "queue-list-probe"],
+    )
+    completed = _run_agentfleet(["queue", "sleeper", "--json"], env)
+
+    fixture = documents.load_fixture("offline-identity-running")
+    assert completed.returncode == fixture["exit_code"]
+    assert completed.stdout.decode("utf-8") == fixture["stdout"]
+    runs = _run_argvs(_recorded(consumer_env))
+    assert [_agentctl_argvs_of_run(run) for run in runs] == [OFFLINE_IDENTITY_ARGV]
+
+
+@pytest.mark.parametrize(
+    "fixture_name", ["queue-list-probe-running", "queue-list-probe-unsupported"]
+)
+def test_queue_of_a_stopped_instance_relays_the_probe_refusal(
+    consumer_env: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_name: str,
+) -> None:
+    refusal = {**documents.load_fixture(fixture_name), "argv": PROBE_QUEUE_ARGV}
+    env = _probe_env(
+        consumer_env,
+        tmp_path,
+        monkeypatch,
+        [],
+        {"offline-identity": _offline_identity(["queue"]), "probe-refusal": refusal},
+    )
+    completed = _run_agentfleet(["queue", "sleeper", "--json"], env)
+
+    assert completed.returncode == refusal["exit_code"]
+    assert completed.stdout.decode("utf-8") == refusal["stdout"]
+
+
+def test_queue_of_a_paused_instance_is_refused_with_no_run(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paused = json.loads(json.dumps(PROBE_FLEET))
+    paused["containers"][0]["state"] = "paused"
+    env = _probe_env(consumer_env, tmp_path, monkeypatch, [], fleet=paused)
+    completed = _run_agentfleet(["queue", "sleeper", "--json"], env)
+
+    table = documents.client_table()
+    assert completed.returncode == int(table["client.instance_running"]["exit_code"])
+    assert _run_argvs(_recorded(consumer_env)) == []
+    assert _exec_argvs(_recorded(consumer_env)) == []
+
+
+def test_queue_list_probe_timeout_is_the_queue_list_default() -> None:
+    assert client.timeout_for("queue-list") == client.QUEUE_LIST_TIMEOUT == 30.0

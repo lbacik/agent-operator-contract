@@ -247,6 +247,18 @@
       "classification": "unsupported",
       "note": "Exit 3, unsupported with details.mode offline: queue list is not available offline."
     },
+    "queue-list-probe": {
+      "classification": "success",
+      "note": "Exit 0, ok:true through a Probe of a stopped instance (--probe, then -- and the container's command arguments): the same QueueList as online."
+    },
+    "queue-list-probe-running": {
+      "classification": "rejection",
+      "note": "Exit 1, rejected with details.reason instance_running: the Probe reached a volume a live engine holds."
+    },
+    "queue-list-probe-unsupported": {
+      "classification": "unsupported",
+      "note": "Exit 3, unsupported with details.mode probe: a Probe serves only queue list."
+    },
     "queue-list-truncated": {
       "classification": "success",
       "note": "Exit 0, ok:true with --limit 2: two items of a Queue Count of 5; the list is truncated, the count is not."

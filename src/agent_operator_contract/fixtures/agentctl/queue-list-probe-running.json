@@ -1,0 +1,17 @@
+{
+  "argv": [
+    "--contract",
+    "1",
+    "--probe",
+    "queue",
+    "list",
+    "--limit",
+    "10",
+    "--",
+    "agent",
+    "worker"
+  ],
+  "exit_code": 1,
+  "stdout": "{\"contract\":\"1.3\",\"error\":{\"code\":\"rejected\",\"details\":{\"reason\":\"instance_running\"},\"message\":\"a live engine holds the volume; refusing the probe\",\"retryable\":false},\"ok\":false}\n",
+  "stderr": ""
+}

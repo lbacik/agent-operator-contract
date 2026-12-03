@@ -885,6 +885,7 @@ def test_queue_list_results_validate_against_schema_and_library() -> None:
         "queue-list",
         "queue-list-truncated",
         "queue-list-incomplete",
+        "queue-list-probe",
     }
     for name, result in results:
         assert QUEUE_LIST_VALIDATOR.is_valid(result), name

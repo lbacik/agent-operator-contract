@@ -12,7 +12,10 @@ running agent container.
   described Fleet for listing and inspection, answers `exec` of `agentctl`
   by replaying fixtures matched on argv, answers Offline Read `run` of a
   stopped container's image (matched by image, every mount read-only,
-  `--network none`, `--rm`) the same way, and records every invocation.
+  `--network none`, `--rm`) the same way, answers a Probe `run` (`--probe`:
+  every network of the container, each `-e NAME` without a value and set in
+  the fake's own environment), and records every invocation, with the
+  values of any `-e` names it was handed.
 - `example-fleet.json`: an example Fleet description with a duplicate name
   and a Compose one-off container.
 - `../test_consumer.py`: the suite that runs `agentfleet` against the fake.
@@ -39,7 +42,10 @@ discovery labels plus container state:
 
 A stopped container carries `image` plus its `volumes`/`binds`: `inspect`
 reports them as `Mounts`, and `run` replays the Offline Read of that image
-with every mount re-mounted read-only at the same destination.
+with every mount re-mounted read-only at the same destination. For a
+Probe it may also carry `networks`, `env` (`NAME=value` strings) and `cmd`,
+which `inspect` reports as `NetworkSettings.Networks`, `Config.Env` and
+`Config.Cmd`.
 
 `oneoff: true` sets `com.docker.compose.oneoff=True`, which the consumer
 drops even when labelled. Two containers with the same `name` model a

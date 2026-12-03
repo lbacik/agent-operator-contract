@@ -11,6 +11,7 @@ import dataclasses
 import hashlib
 import io
 import json
+import subprocess
 import tarfile
 import threading
 import time
@@ -19,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from agent_operator_contract import documents, producer_suite, shared
+from agent_operator_contract import client, documents, producer_suite, shared
 
 CTX = producer_suite.SuiteContext(
     container="stub-abc123",
@@ -44,11 +45,24 @@ FULL_CTX = producer_suite.SuiteContext(
     ],
 )
 
-TRANSPORT_SEAMS = ("_call_harness", "_docker_exec", "_popen_export", "_docker_run", "_popen_run")
+TRANSPORT_SEAMS = (
+    "_call_harness",
+    "_docker_exec",
+    "_popen_export",
+    "_docker_run",
+    "_popen_run",
+    "_docker_inspect",
+    "_docker_probe",
+    "_volume_digest",
+)
 """The suite functions that start a real subprocess (harness or docker)."""
 
 _REAL_POPEN_EXPORT = producer_suite._popen_export
 """The unpatched export seam, for the one test that drives a real pipe on purpose."""
+
+_REAL_DOCKER_PROBE = producer_suite._docker_probe
+_REAL_VOLUME_DIGEST = producer_suite._volume_digest
+"""The unpatched Probe and digest seams, driven with a faked ``subprocess.run``."""
 
 
 def _refusing_seam(name: str) -> Any:
@@ -1063,6 +1077,10 @@ def test_scenario_ids_are_stable() -> None:
         "queue-list-offline",
         "queue-list-unavailable",
         "queue-list-partial",
+        "probe-queue-list",
+        "probe-unsupported",
+        "probe-writes-nothing",
+        "probe-while-running",
     ]
 
 
@@ -3004,7 +3022,12 @@ def test_settle_leaves_a_recovering_instance_without_a_retained_attempt_alone(
 
 QUEUE_CTX = dataclasses.replace(CTX, capabilities=["next-issue", "queue", "stop-after"])
 
-QUEUE_SCENARIOS = producer_suite.OPERATION_COVERAGE["queue list [--limit N]"]
+QUEUE_SCENARIOS = tuple(
+    scenario_id
+    for scenario_id in producer_suite.OPERATION_COVERAGE["queue list [--limit N]"]
+    if not scenario_id.startswith("probe-")
+)
+"""The online ``queue list`` scenarios; the Probe scenarios have their own tests."""
 
 
 def _queue_producer(monkeypatch: pytest.MonkeyPatch, *flaws: str) -> _FakeProducer:
@@ -3198,3 +3221,332 @@ def test_unsupported_capability_fails_when_queue_list_is_served_unadvertised(
 
     assert outcome.status == "failed"
     assert outcome.detail.startswith("queue:")
+
+
+PROBE_SCENARIOS = (
+    "probe-queue-list",
+    "probe-unsupported",
+    "probe-writes-nothing",
+    "probe-while-running",
+)
+
+PROBE_SECRET = "s3cr3t-tracker-token"
+
+
+class _FakeContainer:
+    """``docker inspect``, Probe and volume-digest fakes over a fake producer.
+
+    The Probe argv is built by the shared client from the inspect entry, so
+    the scenarios exercise the real construction. ``flaws`` models broken
+    producers and consumers: ``probe_differs`` answers a different Queue
+    Count, ``probe_serves_all`` serves every operation, ``probe_writes``
+    changes the volume, ``probe_ignores_lock`` serves beside a live engine
+    and ``inspect_hides_running`` reports a running container as exited.
+    """
+
+    def __init__(self, producer: _FakeProducer, flaws: set[str]) -> None:
+        self.producer = producer
+        self.flaws = flaws
+        self.volume_writes = 0
+        self.probes: list[list[str]] = []
+
+    def inspect(self, ctx: producer_suite.SuiteContext) -> dict[str, Any]:
+        running = self.producer.alive and "inspect_hides_running" not in self.flaws
+        return {
+            "Id": ctx.container,
+            "Image": "sha256:abc",
+            "Config": {
+                "Env": ["PATH=/usr/bin", f"TRACKER_TOKEN={PROBE_SECRET}"],
+                "Cmd": ["sleep", "infinity"],
+            },
+            "NetworkSettings": {"Networks": {"bridge": {}}},
+            "Mounts": [{"Type": "volume", "Name": "stub-data", "Destination": "/data"}],
+            "State": {"Status": "running" if running else "exited", "Running": running},
+        }
+
+    def probe(
+        self,
+        ctx: producer_suite.SuiteContext,
+        target: Any,
+        agentctl_argv: list[str],
+        timeout: float | None = None,
+    ) -> producer_suite.DockerResult:
+        argv = client.probe_docker_argv(target, agentctl_argv)
+        assert not any(PROBE_SECRET in arg for arg in argv)
+        assert client.probe_environment(target, {})["TRACKER_TOKEN"] == PROBE_SECRET
+        image = argv.index("--entrypoint") + 2
+        agentctl = argv[image + 1 :]
+        self.probes.append(agentctl)
+        assert agentctl[:3] == ["--contract", "1", "--probe"]
+        separator = agentctl.index("--")
+        assert agentctl[separator + 1 :] == ["sleep", "infinity"]
+        operation = agentctl[3:separator]
+        if "probe_writes" in self.flaws:
+            self.volume_writes += 1
+        locked = not self.producer.engine_lock.acquire(blocking=False)
+        if not locked:
+            self.producer.engine_lock.release()
+        if locked and "probe_ignores_lock" not in self.flaws:
+            return producer_suite.DockerResult(
+                1, _fail("rejected", {"reason": "instance_running"}), ""
+            )
+        if operation[:2] != ["queue", "list"] and "probe_serves_all" not in self.flaws:
+            if "--request-id" in operation:
+                request_id = operation[operation.index("--request-id") + 1]
+                return producer_suite.DockerResult(
+                    3, _fail_with_request("unsupported", request_id, {"mode": "probe"}), ""
+                )
+            return producer_suite.DockerResult(3, _fail("unsupported", {"mode": "probe"}), "")
+        if operation[:2] != ["queue", "list"]:
+            return producer_suite.DockerResult(0, _ok(IDENTITY), "")
+        answered = self.producer._queue_list(["--contract", "1", *operation])
+        if "probe_differs" in self.flaws and answered.exit_code == 0:
+            doc = json.loads(answered.stdout)
+            doc["result"]["items"] = doc["result"]["items"][1:]
+            doc["result"]["count"]["value"] -= 1
+            return producer_suite.DockerResult(0, shared.render_document(doc), "")
+        return answered
+
+    def digest(self, ctx: producer_suite.SuiteContext) -> str:
+        assert not self.producer.alive, "the volumes are digested from the stopped container"
+        return f"writes:{self.volume_writes}"
+
+
+def _probe_producer(
+    monkeypatch: pytest.MonkeyPatch, *flaws: str
+) -> tuple[_FakeProducer, _FakeContainer]:
+    """A queue-advertising fake whose container can be inspected, probed and digested."""
+    producer = _queue_producer(monkeypatch)
+    container = _FakeContainer(producer, set(flaws))
+    inner = producer_suite._call_harness
+
+    def harness(
+        cmd: Any, verb: str, params: dict[str, Any], timeout: float
+    ) -> producer_suite.HarnessResult:
+        if verb == "hold-lock":
+            with producer.engine_lock:
+                time.sleep(params["duration_ms"] / 1000.0)
+            return producer_suite.HarnessResult("ok", {"held_ms": params["duration_ms"]}, "")
+        return inner(cmd, verb, params, timeout)
+
+    monkeypatch.setattr(producer_suite, "_call_harness", harness)
+    monkeypatch.setattr(producer_suite, "_docker_inspect", container.inspect)
+    monkeypatch.setattr(producer_suite, "_docker_probe", container.probe)
+    monkeypatch.setattr(producer_suite, "_volume_digest", container.digest)
+    return producer, container
+
+
+def _probe_outcomes(
+    ctx: producer_suite.SuiteContext,
+) -> dict[str, producer_suite.ScenarioOutcome]:
+    harness = ["fake-harness"]
+    outcomes = [
+        producer_suite.scenario_probe_queue_list(ctx, harness),
+        producer_suite.scenario_probe_unsupported(ctx, harness),
+        producer_suite.scenario_probe_writes_nothing(ctx, harness),
+        producer_suite.scenario_probe_while_running(ctx, harness, duration_ms=800, settle_s=0.05),
+    ]
+    return {outcome.scenario_id: outcome for outcome in outcomes}
+
+
+def test_probe_scenarios_pass_and_leave_a_clean_instance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    producer, container = _probe_producer(monkeypatch)
+
+    outcomes = _probe_outcomes(QUEUE_CTX)
+
+    assert sorted(outcomes) == sorted(PROBE_SCENARIOS)
+    for outcome in outcomes.values():
+        assert outcome.status == "passed", (outcome.scenario_id, outcome.detail)
+    assert producer.alive
+    assert producer.eligible == set()
+    assert producer.tracker == {"state": "ok"}
+    assert producer.intake == "open"
+    limited = ["--contract", "1", "--probe", "queue", "list", "--limit", "1", "--", "sleep"]
+    assert [*limited, "infinity"] in container.probes
+
+
+@pytest.mark.parametrize(
+    ("flaw", "scenario_id"),
+    [
+        ("probe_differs", "probe-queue-list"),
+        ("probe_serves_all", "probe-unsupported"),
+        ("probe_writes", "probe-writes-nothing"),
+        ("probe_ignores_lock", "probe-while-running"),
+        ("inspect_hides_running", "probe-while-running"),
+    ],
+)
+def test_probe_scenario_fails_on_a_broken_producer(
+    monkeypatch: pytest.MonkeyPatch, flaw: str, scenario_id: str
+) -> None:
+    producer, _ = _probe_producer(monkeypatch, flaw)
+
+    outcome = _probe_outcomes(QUEUE_CTX)[scenario_id]
+
+    assert outcome.status == "failed", outcome.detail
+    assert producer.alive
+
+
+def test_probe_unsupported_fails_when_a_probed_stop_is_stored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    producer, container = _probe_producer(monkeypatch)
+    real_probe = container.probe
+
+    def storing(
+        ctx: producer_suite.SuiteContext,
+        target: Any,
+        agentctl_argv: list[str],
+        timeout: float | None = None,
+    ) -> producer_suite.DockerResult:
+        if agentctl_argv[:1] == ["stop"]:
+            request_id = agentctl_argv[agentctl_argv.index("--request-id") + 1]
+            producer._record(request_id, "stop", "completed")
+        return real_probe(ctx, target, agentctl_argv, timeout)
+
+    monkeypatch.setattr(producer_suite, "_docker_probe", storing)
+
+    outcome = producer_suite.scenario_probe_unsupported(QUEUE_CTX, ["fake-harness"])
+
+    assert outcome.status == "failed"
+    assert "stored" in outcome.detail
+
+
+def test_probe_writes_nothing_expects_a_queue_list_without_set_tracker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _probe_producer(monkeypatch)
+    supported = producer_suite._call_harness
+
+    def no_tracker(
+        cmd: Any, verb: str, params: dict[str, Any], timeout: float
+    ) -> producer_suite.HarnessResult:
+        if verb == "set-tracker":
+            return producer_suite.HarnessResult("unsupported", None, "verb:set-tracker")
+        return supported(cmd, verb, params, timeout)
+
+    monkeypatch.setattr(producer_suite, "_call_harness", no_tracker)
+
+    outcome = producer_suite.scenario_probe_writes_nothing(QUEUE_CTX, ["fake-harness"])
+
+    assert outcome.status == "passed", outcome.detail
+
+
+def test_probe_writes_nothing_is_not_run_without_volumes(monkeypatch: pytest.MonkeyPatch) -> None:
+    _probe_producer(monkeypatch)
+    ctx = dataclasses.replace(QUEUE_CTX, volumes=())
+
+    outcome = producer_suite.scenario_probe_writes_nothing(ctx, ["fake-harness"])
+
+    assert outcome.status == "not_run"
+
+
+def test_probe_while_running_is_not_run_without_hold_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    _probe_producer(monkeypatch)
+    supported = producer_suite._call_harness
+
+    def no_hold(
+        cmd: Any, verb: str, params: dict[str, Any], timeout: float
+    ) -> producer_suite.HarnessResult:
+        if verb == "hold-lock":
+            return producer_suite.HarnessResult("unsupported", None, "verb:hold-lock")
+        return supported(cmd, verb, params, timeout)
+
+    monkeypatch.setattr(producer_suite, "_call_harness", no_hold)
+
+    outcome = producer_suite.scenario_probe_while_running(
+        QUEUE_CTX, ["fake-harness"], duration_ms=800, settle_s=0.05
+    )
+
+    assert outcome.status == "not_run"
+
+
+def test_probe_scenario_fails_when_docker_inspect_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    producer, _ = _probe_producer(monkeypatch)
+
+    def broken(ctx: producer_suite.SuiteContext) -> dict[str, Any]:
+        raise OSError("docker inspect exited 1: no such container")
+
+    monkeypatch.setattr(producer_suite, "_docker_inspect", broken)
+
+    outcome = producer_suite.scenario_probe_queue_list(QUEUE_CTX, ["fake-harness"])
+
+    assert outcome.status == "failed"
+    assert "docker inspect failed" in outcome.detail
+    assert producer.alive
+
+
+class _Completed:
+    def __init__(self, returncode: int, stdout: Any, stderr: Any = "") -> None:
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def test_docker_probe_passes_environment_values_only_in_the_child_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(producer_suite, "_docker_probe", _REAL_DOCKER_PROBE)
+    calls: list[dict[str, Any]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> _Completed:
+        calls.append({"argv": argv, **kwargs})
+        return _Completed(0, _ok({"items": []}))
+
+    monkeypatch.setattr(subprocess, "run", run)
+    entry = _FakeContainer(_FakeProducer(QUEUE_CTX), set()).inspect(QUEUE_CTX)
+    entry["State"] = {"Status": "exited", "Running": False}
+    target = client.probe_target_from_inspect(entry, name="stub", exec_user="agent")
+
+    answered = producer_suite._docker_probe(QUEUE_CTX, target, ["queue", "list"])
+
+    assert answered.exit_code == 0
+    assert calls[0]["argv"][0] == QUEUE_CTX.docker
+    assert calls[0]["argv"][1:] == client.probe_docker_argv(target, ["queue", "list"])
+    assert not any(PROBE_SECRET in arg for arg in calls[0]["argv"])
+    assert calls[0]["env"]["TRACKER_TOKEN"] == PROBE_SECRET
+    assert calls[0]["timeout"] == client.QUEUE_LIST_TIMEOUT
+
+
+def _volume_tar(files: dict[str, tuple[bytes, int]]) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
+        for name, (data, mtime) in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mtime = mtime
+            archive.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def test_volume_digest_sees_content_mtime_and_new_files(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(producer_suite, "_volume_digest", _REAL_VOLUME_DIGEST)
+    served: list[bytes] = []
+    argvs: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> _Completed:
+        argvs.append(argv)
+        return _Completed(0, served[-1], b"")
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    def digest(files: dict[str, tuple[bytes, int]]) -> str:
+        served.append(_volume_tar(files))
+        return producer_suite._volume_digest(QUEUE_CTX)
+
+    base = digest({"data/state.json": (b"{}", 100)})
+
+    assert digest({"data/state.json": (b"{}", 100)}) == base
+    assert digest({"data/state.json": (b"{} ", 100)}) != base
+    assert digest({"data/state.json": (b"{}", 101)}) != base
+    assert digest({"data/state.json": (b"{}", 100), "data/lock": (b"", 100)}) != base
+    assert argvs[0] == [QUEUE_CTX.docker, "cp", f"{QUEUE_CTX.container}:/data", "-"]
+
+
+def test_volume_digest_raises_when_docker_cp_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(producer_suite, "_volume_digest", _REAL_VOLUME_DIGEST)
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kwargs: _Completed(1, b"", b"nope"))
+
+    with pytest.raises(OSError, match="nope"):
+        producer_suite._volume_digest(QUEUE_CTX)

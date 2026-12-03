@@ -1,0 +1,14 @@
+{
+  "argv": [
+    "--contract",
+    "1",
+    "--probe",
+    "identity",
+    "--",
+    "agent",
+    "worker"
+  ],
+  "exit_code": 3,
+  "stdout": "{\"contract\":\"1.3\",\"error\":{\"code\":\"unsupported\",\"details\":{\"mode\":\"probe\"},\"message\":\"operation 'identity' is not available in a probe\",\"retryable\":false},\"ok\":false}\n",
+  "stderr": ""
+}

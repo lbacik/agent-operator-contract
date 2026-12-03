@@ -6,7 +6,8 @@ Runnable as a module from the installed package::
 
 The suite talks to the producer only through ``agentctl`` over real
 ``docker exec`` and ``docker run`` (spec section 3), and to the engine only
-through the Conformance Harness (spec section 15.1). Every producer reply is
+through the Conformance Harness (spec section 15.1). A Probe (spec section
+3.4) is built and run through the shared client's own Probe construction. Every producer reply is
 validated in producer mode against the schemas. Scenarios have stable
 identifiers; output is one line per scenario (passed, failed or not run with a
 reason) plus a summary, and the exit code is non-zero when any scenario
@@ -32,11 +33,11 @@ import sys
 import tarfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
-from agent_operator_contract import CONTRACT_MAJOR, documents
+from agent_operator_contract import CONTRACT_MAJOR, client, documents
 
 HarnessStatus = Literal["ok", "unsupported", "error"]
 """How one harness call classified: answered, not supported, or broken."""
@@ -269,6 +270,99 @@ def _popen_run(ctx: SuiteContext, agentctl_argv: list[str]) -> subprocess.Popen[
         stderr=subprocess.PIPE,
         bufsize=0,
     )
+
+
+def _docker_inspect(ctx: SuiteContext) -> dict[str, Any]:
+    """Read the instance container's ``docker inspect`` entry (spec section 3.4).
+
+    Raises ``OSError``, ``ValueError`` or ``subprocess.TimeoutExpired`` when
+    Docker cannot answer with one entry.
+    """
+    completed = subprocess.run(
+        [ctx.docker, "inspect", ctx.container],
+        capture_output=True,
+        text=True,
+        timeout=ctx.timeout,
+    )
+    if completed.returncode != 0:
+        raise OSError(f"docker inspect exited {completed.returncode}: {completed.stderr.strip()}")
+    entries = json.loads(completed.stdout)
+    if not isinstance(entries, list) or not entries or not isinstance(entries[0], dict):
+        raise ValueError("docker inspect did not answer one entry")
+    entry: dict[str, Any] = entries[0]
+    return entry
+
+
+def _docker_probe(
+    ctx: SuiteContext,
+    target: client.ProbeTarget,
+    agentctl_argv: list[str],
+    timeout: float | None = None,
+) -> DockerResult:
+    """Run one Probe exactly as the shared client builds it (spec section 3.4).
+
+    The argv comes from :func:`client.probe_docker_argv` and the environment
+    values only from :func:`client.probe_environment`, never from argv.
+    """
+    completed = subprocess.run(
+        [ctx.docker, *client.probe_docker_argv(target, agentctl_argv)],
+        capture_output=True,
+        text=True,
+        timeout=client.QUEUE_LIST_TIMEOUT if timeout is None else timeout,
+        env=client.probe_environment(target),
+    )
+    return DockerResult(completed.returncode, completed.stdout, completed.stderr)
+
+
+def _tar_digest(data: bytes) -> str:
+    """Digest every member of a tar stream: name, type, mode, mtime, size and content."""
+    rows: list[list[Any]] = []
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+        for member in archive.getmembers():
+            content = b""
+            if member.isfile():
+                extracted = archive.extractfile(member)
+                content = extracted.read() if extracted is not None else b""
+            rows.append(
+                [
+                    member.name,
+                    member.type.decode("ascii", "replace"),
+                    member.mode,
+                    member.mtime,
+                    member.size,
+                    member.linkname,
+                    hashlib.sha256(content).hexdigest(),
+                ]
+            )
+    rows.sort()
+    return hashlib.sha256(json.dumps(rows).encode("utf-8")).hexdigest()
+
+
+def _volume_digest(ctx: SuiteContext) -> str:
+    """Digest the instance's state volumes, read from the stopped container.
+
+    ``docker cp <container>:<path> -`` streams each volume's tree as a tar
+    without running anything in the producer image, so the digest needs no
+    tool inside it. A file whose content, mode or mtime changed, or a file
+    added or removed, changes the digest. Raises ``OSError``,
+    ``tarfile.TarError`` or ``subprocess.TimeoutExpired`` when a volume cannot
+    be read.
+    """
+    digest = hashlib.sha256()
+    for volume in ctx.volumes:
+        path = volume.get("path")
+        if not isinstance(path, str) or not path:
+            continue
+        completed = subprocess.run(
+            [ctx.docker, "cp", f"{ctx.container}:{path}", "-"],
+            capture_output=True,
+            timeout=ctx.timeout,
+        )
+        if completed.returncode != 0:
+            stderr = completed.stderr.decode("utf-8", "replace").strip()
+            raise OSError(f"docker cp of {path} exited {completed.returncode}: {stderr}")
+        digest.update(f"{path}\0{_tar_digest(completed.stdout)}\0".encode())
+    return digest.hexdigest()
 
 
 def _read_first_byte(proc: subprocess.Popen[bytes], budget_s: float) -> tuple[bytes, float]:
@@ -4929,6 +5023,366 @@ def _partial_checks(
     return ScenarioOutcome(scenario_id, "passed")
 
 
+PROBE_QUEUE_ARGV = ("queue", "list")
+"""The agentctl operation of a Probe; the client adds ``--contract 1 --probe`` and ``--``."""
+
+
+def _probe_target(
+    ctx: SuiteContext, scenario_id: str
+) -> tuple[client.ProbeTarget | None, ScenarioOutcome | None]:
+    """Build the Probe target from ``docker inspect`` through the shared client."""
+    try:
+        entry = _docker_inspect(ctx)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return None, ScenarioOutcome(scenario_id, "failed", f"docker inspect failed: {exc}")
+    try:
+        target = client.probe_target_from_inspect(
+            entry, name=ctx.container, exec_user=ctx.exec_user
+        )
+    except client.ClientError as exc:
+        return None, ScenarioOutcome(scenario_id, "failed", f"no probe target: {exc.message}")
+    return target, None
+
+
+def _probe(
+    ctx: SuiteContext, scenario_id: str, target: client.ProbeTarget, agentctl_argv: Sequence[str]
+) -> DockerResult | ScenarioOutcome:
+    """Run one Probe; a transport failure is an outcome."""
+    try:
+        return _docker_probe(ctx, target, list(agentctl_argv))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return ScenarioOutcome(scenario_id, "failed", f"docker run of the probe failed: {exc}")
+
+
+def _while_stopped(
+    ctx: SuiteContext,
+    harness_cmd: Sequence[str],
+    scenario_id: str,
+    checks: Callable[[], ScenarioOutcome],
+) -> ScenarioOutcome:
+    """Stop the container, run ``checks`` and start it again whatever they found.
+
+    A restart failure replaces only a passing verdict, so the first real
+    problem stays the reported one.
+    """
+    _, outcome = _harness(ctx, harness_cmd, scenario_id, "stop-container", {})
+    if outcome is not None:
+        return outcome
+    result = checks()
+    restarted = _restart_after_crash(ctx, harness_cmd, scenario_id)
+    if restarted is not None and result.status == "passed":
+        return restarted
+    return result
+
+
+def _probe_queue_problems(
+    ctx: SuiteContext, answered: DockerResult, expected: dict[str, Any], label: str
+) -> list[str]:
+    """Compare a probed ``queue list`` with the online read before the stop."""
+    problems = _check_queue_list(answered.stdout, answered.exit_code, ctx)
+    if problems:
+        return [f"{label}: {problem}" for problem in problems]
+    result = json.loads(answered.stdout)["result"]
+    for key in ("items", "count", "complete"):
+        if result[key] != expected[key]:
+            return [
+                f"{label}: {key} differs from the online read before the stop:"
+                f" {result[key]!r} != {expected[key]!r}"
+            ]
+    return []
+
+
+def scenario_probe_queue_list(ctx: SuiteContext, harness_cmd: Sequence[str]) -> ScenarioOutcome:
+    """A Probe of the stopped instance answers what ``queue list`` answered online.
+
+    Intake is closed so no Claim changes the items; three issues become
+    eligible and are read online, whole and with ``--limit 1``. After
+    ``stop-container`` the same two reads through a Probe built by the shared
+    client must answer the same ``items``, ``count`` and ``complete`` (spec
+    sections 3.4 and 12.2).
+    """
+    scenario_id = "probe-queue-list"
+    gated = _require_capability(ctx, scenario_id, "queue")
+    if gated is not None:
+        return gated
+    settled = _settle(ctx, harness_cmd, scenario_id)
+    if settled is not None:
+        return settled
+    steer = _ensure_intake(ctx, scenario_id, "closed")
+    if steer is not None:
+        return steer
+    issues = (351, 352, 353)
+    return _queue_cleanup(
+        ctx, harness_cmd, scenario_id, issues, _probe_queue_checks(ctx, harness_cmd, issues)
+    )
+
+
+def _probe_queue_checks(
+    ctx: SuiteContext, harness_cmd: Sequence[str], issues: Sequence[int]
+) -> ScenarioOutcome:
+    scenario_id = "probe-queue-list"
+    outcome = _set_issues(ctx, harness_cmd, scenario_id, issues, True)
+    if outcome is not None:
+        return outcome
+    whole, outcome = _read_queue(ctx, scenario_id)
+    if outcome is not None or whole is None:
+        return outcome or ScenarioOutcome(scenario_id, "failed", "no online queue list")
+    capped, outcome = _read_queue(ctx, scenario_id, "--limit", "1")
+    if outcome is not None or capped is None:
+        return outcome or ScenarioOutcome(scenario_id, "failed", "no online queue list --limit 1")
+
+    def probed() -> ScenarioOutcome:
+        target, problem = _probe_target(ctx, scenario_id)
+        if problem is not None or target is None:
+            return problem or ScenarioOutcome(scenario_id, "failed", "no probe target")
+        for extra, expected in (((), whole), (("--limit", "1"), capped)):
+            answered = _probe(ctx, scenario_id, target, [*PROBE_QUEUE_ARGV, *extra])
+            if isinstance(answered, ScenarioOutcome):
+                return answered
+            label = " ".join(["probe", *PROBE_QUEUE_ARGV, *extra])
+            problems = _probe_queue_problems(ctx, answered, expected, label)
+            if problems:
+                return ScenarioOutcome(scenario_id, "failed", "; ".join(problems))
+        return ScenarioOutcome(scenario_id, "passed")
+
+    return _while_stopped(ctx, harness_cmd, scenario_id, probed)
+
+
+PROBE_REFUSED_OPERATIONS: tuple[tuple[str, ...], ...] = (
+    ("identity",),
+    ("status",),
+    ("attempts", "list"),
+    ("command", "req-probe-unknown"),
+)
+"""Reads a Probe must refuse with ``unsupported`` (spec section 12.2); a mutation is added."""
+
+
+def scenario_probe_unsupported(ctx: SuiteContext, harness_cmd: Sequence[str]) -> ScenarioOutcome:
+    """A Probe of any operation other than ``queue list`` answers ``unsupported``.
+
+    Every read and a ``stop`` sent through a Probe of the stopped instance
+    must answer ``unsupported`` (exit 3) with ``details.mode: "probe"``; the
+    ``stop`` echoes its request ID and, checked online after the restart,
+    stored nothing (spec sections 4.1 and 12.2).
+    """
+    scenario_id = "probe-unsupported"
+    gated = _require_capability(ctx, scenario_id, "queue")
+    if gated is not None:
+        return gated
+    settled = _settle(ctx, harness_cmd, scenario_id)
+    if settled is not None:
+        return settled
+    request_id = _new_request_id()
+    stop = ("stop", "--request-id", request_id, "--expect-repo", ctx.repository)
+
+    def probed() -> ScenarioOutcome:
+        target, problem = _probe_target(ctx, scenario_id)
+        if problem is not None or target is None:
+            return problem or ScenarioOutcome(scenario_id, "failed", "no probe target")
+        for operation in (*PROBE_REFUSED_OPERATIONS, stop):
+            answered = _probe(ctx, scenario_id, target, operation)
+            if isinstance(answered, ScenarioOutcome):
+                return answered
+            label = f"probe {operation[0]}"
+            problems = _check_error(answered.stdout, answered.exit_code, "unsupported")
+            if problems:
+                return ScenarioOutcome(scenario_id, "failed", f"{label}: {'; '.join(problems)}")
+            error = json.loads(answered.stdout)["error"]
+            if error.get("details") != {"mode": "probe"}:
+                return ScenarioOutcome(
+                    scenario_id,
+                    "failed",
+                    f"{label}: details must be mode probe, got {error.get('details')!r}",
+                )
+            if operation is stop and error.get("request_id") != request_id:
+                return ScenarioOutcome(
+                    scenario_id, "failed", "probe stop: unsupported must echo the request ID"
+                )
+        return ScenarioOutcome(scenario_id, "passed")
+
+    result = _while_stopped(ctx, harness_cmd, scenario_id, probed)
+    if result.status != "passed":
+        return result
+    stored = _exec(scenario_id, ["--contract", "1", "command", request_id], ctx)
+    if isinstance(stored, ScenarioOutcome):
+        return stored
+    if _check_error(stored.stdout, stored.exit_code, "not_found"):
+        return ScenarioOutcome(scenario_id, "failed", f"a probed stop stored {request_id}")
+    return ScenarioOutcome(scenario_id, "passed")
+
+
+def scenario_probe_writes_nothing(ctx: SuiteContext, harness_cmd: Sequence[str]) -> ScenarioOutcome:
+    """A Probe leaves the stopped instance's state volume unchanged (spec 12.2 and 13).
+
+    The volumes are digested from the stopped container with ``docker cp``
+    before and after a probed ``queue list`` and a probed ``identity``. The
+    tracker is made unreadable first, when the harness can, so the probed
+    read must answer ``unavailable`` with the harness's reason, never a zero
+    count; otherwise it must answer a QueueList.
+    """
+    scenario_id = "probe-writes-nothing"
+    gated = _require_capability(ctx, scenario_id, "queue")
+    if gated is not None:
+        return gated
+    if not ctx.volumes:
+        return ScenarioOutcome(scenario_id, "not_run", "harness setup did not report volumes")
+    settled = _settle(ctx, harness_cmd, scenario_id)
+    if settled is not None:
+        return settled
+    steer = _ensure_intake(ctx, scenario_id, "closed")
+    if steer is not None:
+        return steer
+    issues = (361,)
+    return _queue_cleanup(
+        ctx,
+        harness_cmd,
+        scenario_id,
+        issues,
+        _writes_nothing_checks(ctx, harness_cmd, issues),
+        reset_tracker=True,
+    )
+
+
+def _writes_nothing_checks(
+    ctx: SuiteContext, harness_cmd: Sequence[str], issues: Sequence[int]
+) -> ScenarioOutcome:
+    scenario_id = "probe-writes-nothing"
+    reason = "rate_limited"
+    outcome = _set_issues(ctx, harness_cmd, scenario_id, issues, True)
+    if outcome is not None:
+        return outcome
+    tracker = _call_harness(
+        harness_cmd, "set-tracker", {"state": "unavailable", "reason": reason}, ctx.timeout
+    )
+    if tracker.status == "error":
+        return ScenarioOutcome(
+            scenario_id, "failed", f"harness set-tracker failed: {tracker.detail}"
+        )
+    unreadable = tracker.status == "ok"
+
+    def probed() -> ScenarioOutcome:
+        target, problem = _probe_target(ctx, scenario_id)
+        if problem is not None or target is None:
+            return problem or ScenarioOutcome(scenario_id, "failed", "no probe target")
+        try:
+            before = _volume_digest(ctx)
+        except (OSError, tarfile.TarError, subprocess.TimeoutExpired) as exc:
+            return ScenarioOutcome(scenario_id, "failed", f"cannot read the volumes: {exc}")
+        answered = _probe(ctx, scenario_id, target, PROBE_QUEUE_ARGV)
+        if isinstance(answered, ScenarioOutcome):
+            return answered
+        if unreadable:
+            problems = _check_error(answered.stdout, answered.exit_code, "unavailable")
+            if not problems:
+                details = json.loads(answered.stdout)["error"].get("details")
+                if not isinstance(details, dict) or details.get("reason") != reason:
+                    problems = [f"unavailable must carry reason {reason!r}, got {details!r}"]
+        else:
+            problems = _check_queue_list(answered.stdout, answered.exit_code, ctx)
+        if problems:
+            return ScenarioOutcome(
+                scenario_id, "failed", f"probe queue list: {'; '.join(problems)}"
+            )
+        refused = _probe(ctx, scenario_id, target, ("identity",))
+        if isinstance(refused, ScenarioOutcome):
+            return refused
+        problems = _check_error(refused.stdout, refused.exit_code, "unsupported")
+        if problems:
+            return ScenarioOutcome(scenario_id, "failed", f"probe identity: {'; '.join(problems)}")
+        try:
+            after = _volume_digest(ctx)
+        except (OSError, tarfile.TarError, subprocess.TimeoutExpired) as exc:
+            return ScenarioOutcome(scenario_id, "failed", f"cannot read the volumes: {exc}")
+        if after != before:
+            return ScenarioOutcome(scenario_id, "failed", "the probe changed the state volume")
+        return ScenarioOutcome(scenario_id, "passed")
+
+    return _while_stopped(ctx, harness_cmd, scenario_id, probed)
+
+
+def scenario_probe_while_running(
+    ctx: SuiteContext,
+    harness_cmd: Sequence[str],
+    *,
+    duration_ms: int = 5000,
+    settle_s: float = 1.0,
+) -> ScenarioOutcome:
+    """A Probe while the container runs: the consumer refuses, the producer too.
+
+    The shared client must refuse to build a Probe target from the running
+    container's ``docker inspect``. Built anyway, the Probe runs while the
+    harness holds the engine lock, and the producer must answer ``rejected``
+    with ``details.reason: "instance_running"`` (spec section 12.2).
+    """
+    scenario_id = "probe-while-running"
+    gated = _require_capability(ctx, scenario_id, "queue")
+    if gated is not None:
+        return gated
+    settled = _settle(ctx, harness_cmd, scenario_id)
+    if settled is not None:
+        return settled
+    try:
+        entry = _docker_inspect(ctx)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return ScenarioOutcome(scenario_id, "failed", f"docker inspect failed: {exc}")
+    try:
+        client.probe_target_from_inspect(entry, name=ctx.container, exec_user=ctx.exec_user)
+    except client.InstanceRunningError:
+        pass
+    except client.ClientError as exc:
+        return ScenarioOutcome(scenario_id, "failed", f"no probe target: {exc.message}")
+    else:
+        return ScenarioOutcome(
+            scenario_id, "failed", "the client must refuse to probe a running container"
+        )
+    try:
+        target = client.probe_target_from_inspect(
+            entry, name=ctx.container, exec_user=ctx.exec_user, allow_running=True
+        )
+    except client.ClientError as exc:
+        return ScenarioOutcome(scenario_id, "failed", f"no probe target: {exc.message}")
+    held: list[HarnessResult] = []
+
+    def _hold() -> None:
+        held.append(
+            _call_harness(harness_cmd, "hold-lock", {"duration_ms": duration_ms}, ctx.timeout)
+        )
+
+    holder = threading.Thread(target=_hold, daemon=True)
+    holder.start()
+    time.sleep(min(settle_s, duration_ms / 1000.0 / 4))
+    refused = _probe(ctx, scenario_id, target, PROBE_QUEUE_ARGV)
+    still_held = holder.is_alive()
+    holder.join(timeout=max(ctx.timeout, duration_ms / 1000.0 + 5.0))
+    if isinstance(refused, ScenarioOutcome):
+        return refused
+    if not held:
+        return ScenarioOutcome(scenario_id, "failed", "hold-lock never answered")
+    if held[0].status == "unsupported":
+        return ScenarioOutcome(
+            scenario_id, "not_run", f"harness verb is not supported ({held[0].detail})"
+        )
+    if held[0].status != "ok":
+        return ScenarioOutcome(scenario_id, "failed", f"harness hold-lock failed: {held[0].detail}")
+    problems = _check_error(refused.stdout, refused.exit_code, "rejected")
+    if problems:
+        return ScenarioOutcome(scenario_id, "failed", "; ".join(problems))
+    details = json.loads(refused.stdout)["error"].get("details")
+    if not isinstance(details, dict) or details.get("reason") != "instance_running":
+        return ScenarioOutcome(
+            scenario_id,
+            "failed",
+            f"details.reason must be instance_running: {refused.stdout.strip()}",
+        )
+    if not still_held:
+        return ScenarioOutcome(
+            scenario_id,
+            "failed",
+            "hold-lock finished before the probe; the lock was not held during the probe",
+        )
+    return ScenarioOutcome(scenario_id, "passed")
+
+
 SCENARIOS: tuple[Scenario, ...] = (
     Scenario("identity", "online identity matches the harness setup"),
     Scenario("status", "online status validates and matches the harness setup"),
@@ -5059,6 +5513,22 @@ SCENARIOS: tuple[Scenario, ...] = (
         "queue-list-partial",
         "a tracker read cut short answers complete: false with a lower-bound count",
     ),
+    Scenario(
+        "probe-queue-list",
+        "a probe of the stopped instance answers the queue list it answered online",
+    ),
+    Scenario(
+        "probe-unsupported",
+        "a probe of any operation other than queue list answers unsupported",
+    ),
+    Scenario(
+        "probe-writes-nothing",
+        "a probe leaves the stopped instance's state volume unchanged",
+    ),
+    Scenario(
+        "probe-while-running",
+        "a probe of a running container is refused by the client and the producer",
+    ),
 )
 """Every scenario of this suite version, with stable identifiers."""
 
@@ -5094,6 +5564,10 @@ SECTION_14_COVERAGE: dict[str, tuple[str, ...]] = {
     ),
     "Tracker unreadable during `queue list`": ("queue-list-unavailable",),
     "Tracker read cut short": ("queue-list-partial",),
+    "Probe of a stopped instance": ("probe-queue-list",),
+    "Probe of any operation other than `queue list`": ("probe-unsupported",),
+    "Probe while the container is running": ("probe-while-running",),
+    "Probe of a stopped instance, then its state volume": ("probe-writes-nothing",),
 }
 """Which scenarios cover each row of spec section 14, keyed by the row's first cell.
 
@@ -5128,6 +5602,10 @@ OPERATION_COVERAGE: dict[str, tuple[str, ...]] = {
         "queue-list-offline",
         "queue-list-unavailable",
         "queue-list-partial",
+        "probe-queue-list",
+        "probe-unsupported",
+        "probe-writes-nothing",
+        "probe-while-running",
     ),
 }
 """Which scenarios exercise each operation of spec section 6, keyed by its table cell.
@@ -5188,6 +5666,10 @@ def run_all(ctx: SuiteContext, harness_cmd: Sequence[str]) -> list[ScenarioOutco
         scenario_queue_list_offline(ctx),
         scenario_queue_list_unavailable(ctx, harness_cmd),
         scenario_queue_list_partial(ctx, harness_cmd),
+        scenario_probe_queue_list(ctx, harness_cmd),
+        scenario_probe_unsupported(ctx, harness_cmd),
+        scenario_probe_writes_nothing(ctx, harness_cmd),
+        scenario_probe_while_running(ctx, harness_cmd),
     ]
 
 
