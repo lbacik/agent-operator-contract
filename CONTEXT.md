@@ -80,6 +80,10 @@ _Avoid_: source, bucket (a bucket is a **Token Bucket**)
 A model conversation an engine starts beside an Attempt's main conversation to do delegated work. Its spend counts under the `subagent` Usage Origin.
 _Avoid_: review seat (an engine-native review participant), worker
 
+**Queue Count**:
+The number of tracker items on which a Managed Instance would now open a new Claim under its own eligibility rules, across every way its engine reaches a Claim. It counts each item's own eligibility only: it ignores Intake, `next issue` and everything else that blocks every Claim of the instance (a Retained Attempt, the infrastructure-error guard, a Halt), and excludes items held by the active or a Retained Attempt. An unknown Queue Count is never zero.
+_Avoid_: backlog, demand (the sum across several Managed Instances, an orchestrator's concern), queue depth
+
 **Contract Event**:
 A structured lifecycle event whose name and fields the contract defines. Engines may add native events under the `native.` prefix.
 _Avoid_: log line
@@ -109,6 +113,10 @@ _Avoid_: tool use (the provider's message block), action, step
 **Offline Read**:
 Serving the read-only part of the contract from a stopped Managed Instance's state volume, mounted read-only into a throwaway container of the same image.
 _Avoid_: cold read, docker cp
+
+**Probe**:
+Reading a stopped Managed Instance's Queue Count in a throwaway container of the same image, with the container's network, environment and arguments and its state volumes mounted read-only. It takes no lock, writes nothing, opens no Claim and serves nothing but the queue read. Distinct from an Offline Read, which has no network.
+_Avoid_: Offline Read, cold start, dry run
 
 ## Invocation
 
