@@ -104,6 +104,10 @@ An Offline Read runs the image with ``docker run`` and no environment
 (spec section 3.2), so the stub reads its Target Repository and Operator
 Capabilities from the volume, as a real engine reads its own configuration.
 The environment wins when it is set (direct invocations in unit tests).
+For an Unstarted Instance (harness ``setup`` with ``started: false``) the
+file holds only the capabilities until the engine first starts and records
+the Target Repository; until then ``identity`` offline answers
+``repository: null``.
 """
 
 
@@ -127,14 +131,26 @@ def _advertised_capabilities() -> set[str]:
     return set(shared.OPERATOR_CAPABILITIES) - {"pool"}
 
 
-def _repository() -> str:
+def _recorded_repository() -> str | None:
+    """The Target Repository, or None when the volume records none (an Unstarted Instance).
+
+    The engine records it on the volume when it first starts (the harness
+    ``start-container`` stands in for that), so an Offline Read of a volume
+    the engine never ran on names no Target Repository (spec section 12.1,
+    since 1.4). It is never derived from an image default.
+    """
     raw = os.environ.get("CONTRACT_REPOSITORY")
     if raw is not None:
         return raw
     configured = _volume_config().get("repository")
     if isinstance(configured, str) and configured:
         return configured
-    return "example-owner/example-repo"
+    return None
+
+
+def _repository() -> str:
+    """The Target Repository online, where the running engine always knows it."""
+    return _recorded_repository() or "example-owner/example-repo"
 
 
 def _state_path() -> str | None:
@@ -562,7 +578,7 @@ def _identity(offline: bool, state: dict[str, Any] | None = None) -> dict[str, o
         "backend": os.environ.get("CONTRACT_BACKEND", "stub"),
         "agent_version": os.environ.get("CONTRACT_AGENT_VERSION", "0.0.0"),
         "contract": {"major": CONTRACT_MAJOR, "minor": shared.CONTRACT_MINOR},
-        "repository": _repository(),
+        "repository": _recorded_repository() if offline else _repository(),
         "mode": "offline" if offline else "online",
         "process_started_at": started_at,
         "capabilities": capabilities,

@@ -1,6 +1,6 @@
 # Operator contract, major version 1
 
-**Status:** final for `v1.0.0`; clarified in `v1.0.2`, `v1.2.1` and `v1.2.2`; minor version 1.1 in `v1.1.0`, 1.2 in `v1.2.0` and 1.3 in `v1.3.0` (§5.2). The tag `v1.0.0` carries this text together with the JSON Schemas, fixtures, conformance suite, shared library and `agentfleet` (adoption step 1 in [the adoption plan](./adoption-plan.md)). From `v1.0.0` on, the [JSON Schemas](../src/agent_operator_contract/schemas/) are normative for document shape and this prose is normative for semantics; where they would disagree on shape, the schema wins and the disagreement is a defect to fix in a patch release.
+**Status:** final for `v1.0.0`; clarified in `v1.0.2`, `v1.2.1` and `v1.2.2`; minor version 1.1 in `v1.1.0`, 1.2 in `v1.2.0`, 1.3 in `v1.3.0` and 1.4 in `v1.4.0` (§5.2). The tag `v1.0.0` carries this text together with the JSON Schemas, fixtures, conformance suite, shared library and `agentfleet` (adoption step 1 in [the adoption plan](./adoption-plan.md)). From `v1.0.0` on, the [JSON Schemas](../src/agent_operator_contract/schemas/) are normative for document shape and this prose is normative for semantics; where they would disagree on shape, the schema wins and the disagreement is a defect to fix in a patch release.
 
 **Provenance.** Agreed with the owner in [What versioned operator contract and adoption plan should all four repositories implement?](https://github.com/lbacik/coding-agent/issues/192), building on [What common operator capabilities define an Agent Forge-compatible agent?](https://github.com/lbacik/coding-agent/issues/190#issuecomment-6680989084) (the capability surface) and [Where should the shared agent interface live, and what should it own?](https://github.com/lbacik/coding-agent/issues/191#issuecomment-6681592096) (the repository allocation). Source facts were read at simple-coding-agent `38aaee1`, coding-agent `9a13c34`, agent-forge `04d6eff` and agent-dashboard `b1e5ff4`.
 
@@ -167,6 +167,7 @@ A Probe (§3.4) is evaluated in this order: `--contract` major → argv grammar 
 ## 5. Versions and Operator Capabilities
 
 - The contract version is `major.minor`. A minor adds optional capabilities, optional fields or new error `details`; it never removes or retypes a field, never changes a meaning, and never makes an optional field required. A major is breaking.
+- One exception is stated by name: 1.4 makes `identity.repository` nullable, in Offline Read mode only, for an **Unstarted Instance** (§7.1, §12.1). Under 1.3 no valid `identity` document existed for an Unstarted Instance, because its volume holds no Target Repository and the field was a required `owner/name`, so a 1.3 consumer loses nothing it could read before. A producer that answers `repository: null` reports `identity.contract.minor: 4` or later.
 - A minor MAY add an error code that only the operations of a capability added in the same minor return. A consumer of an older minor classifies an unknown code as malformed, but it never calls those operations, because it does not know the capability.
 - A producer serves exactly one major. A consumer MUST send `--contract <major>` on every call; a producer MUST reply `contract_mismatch` (exit 4) without executing anything when it differs.
 - Consumers MUST ignore unknown fields and unknown enum values in optional fields (rendering them as "unknown"), and MUST NOT infer compatibility from the backend name, the image tag or the library version.
@@ -198,6 +199,7 @@ A consumer SHOULD hide or refuse an operation whose capability is not advertised
 | 1.1 | `v1.1.0` | `Budget.by_origin` (§7.2); the standard optional figures `context_threshold`, `subagents_running` and `subagents_ended` and normative definitions of the context figures (§9.2); the coding-agent mapping of the context figures (§16). |
 | 1.2 | `v1.2.0` | The optional `ManifestEntry` fields `at`, `call_id`, `tool`, `origin` and `conversation` that link Tool Invocations and model outputs (§7.6); the consumer rule for pairing and ordering them (§11.1); both backends' mappings (§16). |
 | 1.3 | `v1.3.0` | The optional `queue` capability and its read `queue list` with the `QueueList` result (§5.1, §6.1, §7.7); the error code `unavailable` (§4); the Probe, which reads a stopped instance's `queue list` with `--probe` and the `--` separator (§3.4, §12.2); Conformance Harness protocol 1.2 with `set-tracker` (§15.1). |
+| 1.4 | `v1.4.0` | `identity.repository` is `null` in an Offline Read of an Unstarted Instance, the one retyped field §5 names (§7.1); the normative Offline Read answers for an Unstarted Instance (§12.1); Conformance Harness protocol 1.3 with `setup`'s optional `started` (§15.1). |
 
 **Provenance of 1.1.** Agreed with the owner in [What changes in the operator contract carry the new token figures, and in which version?](https://github.com/lbacik/coding-agent/issues/560#issuecomment-7040351162). Every change adds an optional field or figure, so a 1.0 consumer reads a 1.1 producer unchanged and a 1.1 consumer reads a 1.0 producer with the new fields absent; the only removal is the backend-specific `native.context_estimate_tokens`. The §9.2 definitions match what simple-coding-agent already reports (its `context_window` is the model's window), and `context_threshold` stays optional for it.
 
@@ -206,6 +208,8 @@ coding-agent's figure meanings move with its 1.1 producer, through its backend m
 **Provenance of 1.2.** Agreed with the owner in [Operator contract 1.2: link tool-call artifacts in the manifest](https://github.com/lbacik/agent-operator-contract/issues/47). Before 1.2 the contract named the `tool_call`, `tool_result` and `model_output` kinds but not how they relate, so a consumer could pair a call with its result only by reverse-engineering each backend's file names or event text, which §11.1 forbids. Every change adds an optional field: a 1.1 consumer ignores the new fields (§5) and reads a 1.2 producer unchanged, and a 1.2 consumer reads a 1.0 or 1.1 producer with the fields absent and shows its artifacts unpaired. Standardising the `transcript` record shape and new Contract Events for tool calls are out of scope: the manifest is the verified source, and a consumer merges it with `events.jsonl` by time.
 
 **Provenance of 1.3.** Agreed with the owner in [Define Queue Count for running and stopped Workers](https://github.com/lbacik/agent-orchestrator/issues/3#issuecomment-7340247532) and settled in [Operator contract 1.3: queue capability and Probe mode](https://github.com/lbacik/agent-operator-contract/issues/57); the Probe is recorded in [ADR 0008](./adr/0008-stopped-instances-are-probed-for-their-queue-with-their-network-and-environment.md). An orchestrator that keeps only a few Managed Instances running needs each instance's Queue Count, also of a stopped one, to decide which to start next, and only the engine can compute it. Every change is optional or new: a 1.2 consumer never calls `queue list`, because it does not know the `queue` capability, so it never meets `unavailable` or a Probe reply; a 1.3 consumer reads a 1.2 producer unchanged and finds `queue` not advertised, online and in an Offline Read of `identity`, so it neither sends `queue list` nor probes. A producer that predates the Probe answers `--probe` with `usage`, which carries no meaning beyond that.
+
+**Provenance of 1.4.** Settled in [Offline Read must carry the container command so a never-started instance names its Target Repository](https://github.com/lbacik/agent-operator-contract/issues/74) and recorded in [ADR 0009](./adr/0009-an-unstarted-instance-is-read-offline-without-a-target-repository.md). Up to 1.3, `identity.repository` was a required `owner/name`, and §12.1 required the Offline Read to serve from the volume alone ([ADR 0004](./adr/0004-stopped-instances-are-read-offline-from-their-volume.md)). The volume of an Unstarted Instance holds no Target Repository, so no producer could answer validly, and a consumer lost the whole `identity`, including the `queue` capability that gates a Probe, and the offline `status`: an orchestrator never started a Worker that had never run. The issue's proposal to pass the container's command arguments to the Offline Read was rejected (ADR 0009). The one retyped field is the exception §5 states: a 1.3 consumer never received a valid document for an Unstarted Instance, so it loses nothing; it still reads every other 1.4 document unchanged. A 1.4 consumer reads a 1.3 producer unchanged, since `null` is only ever an addition.
 
 **Clarified in 1.2.1.** Agreed with the owner in [State the token-bucket relationship normatively](https://github.com/lbacik/agent-operator-contract/issues/50). Before 1.2.1 §7.2 never said whether `input_tokens` includes the cache buckets, and producers read the gap both ways: one backend reported cache-inclusive input while the contract's own 1.1 fixture used disjoint values, so consumers derived different cache-hit ratios from the same spend. The clarification states the disjoint reading normatively (§7.2), defines `budget.raw_tokens` as the four token buckets summed, and defines `cache_hit_rate` from the `main` cell (§9.2). It changes no shape and no minor: `identity.contract` stays `1.2`, and a producer whose provider input is cache-inclusive subtracts the cache buckets through its backend mapping (§16).
 
@@ -266,6 +270,12 @@ Timestamps are RFC 3339 UTC strings with a `Z` suffix. All objects MAY gain fiel
 ```
 
 `mode` is `online` or `offline`. `process_started_at` is `null` offline. `capabilities` is sorted.
+
+`repository` is always present. It is the Target Repository, written `owner/name`, or, since 1.4, `null`:
+
+- `null` is allowed only with `mode: "offline"`, and only for an **Unstarted Instance**: a Managed Instance whose state volume holds no Target Repository recorded by its engine (§12.1). Online, `repository` is never `null`. Offline, once the volume records a Target Repository, `repository` names it.
+- A producer MUST NOT derive `repository` offline from image defaults or from anything else its engine did not record on the volume.
+- A consumer MUST NOT treat `null` as a repository, for example as `--expect-repo`, and MUST NOT treat it as an error. A consumer that does not know the Target Repository does not compare Probe items with it (§7.7).
 
 ### 7.2 StatusSnapshot
 
@@ -602,11 +612,20 @@ A stopped Managed Instance remains observable without starting its engine, which
 - Mutations and `queue list` answer `unsupported` offline.
 - `recent_events` offline MAY be empty; the per-Attempt `events.jsonl` remains available.
 
+Since 1.4, an Offline Read of an **Unstarted Instance**, a Managed Instance whose state volume holds no Target Repository recorded by its engine (the engine has never run on it, or stopped before recording one), answers as follows. Everything comes from the image or is empty; the producer reports `identity.contract.minor: 4` or later.
+
+- `identity`: `backend` and `agent_version` from the image, `mode: "offline"`, `process_started_at: null` and `repository: null` (§7.1). `capabilities` are those the producer would advertise online, leaving out any that depend on configuration it cannot read offline.
+- `status`: `instance.state: "stopped"`, `startup_check: null` and `last_halt: null`; `intake.state: "open"` with `pending_stop`, `stop_plan` and `priority` all `null`; `current_attempt: null`, `last_finished: null`, `recent_commands: []`, `recent_events: []` and `truncated: false`. Its `identity` is the one above.
+- `attempts list`: `{"attempts": [], "next_cursor": null}`.
+- `command <request-id>`, `attempts show` and `attempts export`: `not_found`.
+
+Once the engine has started and recorded its Target Repository, the instance is no longer an Unstarted Instance: online, and offline after it stops, `repository` names it.
+
 ### 12.2 Probe
 
 Since 1.3, a stopped instance's `queue list` is read through a Probe (§3.4), in a throwaway container of the same image with the container's network, environment and command arguments.
 
-- **Consumer.** The consumer MUST check with `docker inspect`, right before it runs the Probe, that the container is not running, and MUST NOT probe a container that is running or whose state it cannot read. It first reads `identity` through an Offline Read (§12.1) and probes only when `identity.capabilities` lists `queue`. A producer that predates `--probe` answers `usage`, which carries no meaning beyond that.
+- **Consumer.** The consumer MUST check with `docker inspect`, right before it runs the Probe, that the container is not running, and MUST NOT probe a container that is running or whose state it cannot read. It first reads `identity` through an Offline Read (§12.1) and probes only when `identity.capabilities` lists `queue`. A producer that predates `--probe` answers `usage`, which carries no meaning beyond that. An Unstarted Instance is probed like any other stopped instance: its `identity.repository` is `null` (§7.1), so the consumer does not compare the Probe's items with it (§7.7).
 - **Producer.** In Probe mode the producer MUST take no volume lock, write nothing, open no Claim and need no model credentials. It answers only `queue list`, with the same `QueueList` it would answer online from the same volume and tracker (§7.7); every other operation answers `unsupported` with `details.mode: "probe"`. A tracker it cannot read is `unavailable`, never a zero `count`. If it detects a live engine holding the volume, it MUST answer `rejected` with `details.reason: "instance_running"`.
 - `identity.mode` is unchanged: it stays `online` or `offline`, and a Probe never serves `identity`.
 
@@ -652,12 +671,15 @@ Each row is a conformance scenario (§15).
 | Probe of any operation other than `queue list` | `unsupported` with `details.mode: "probe"`, exit 3, nothing executed. |
 | Probe while the container is running | Consumer refuses; producer answers `rejected` / `instance_running` if reached. |
 | Probe of a stopped instance, then its state volume | The state volume is unchanged: the Probe took no lock and wrote nothing. |
+| Offline Read of an Unstarted Instance | `identity` answers `repository: null` with `mode: "offline"`; `status`, `attempts list`, `command`, `attempts show` and `attempts export` give the answers of §12.1. |
+| Probe of an Unstarted Instance | `queue list` through a Probe answers as for any stopped instance; the state volume is unchanged. |
+| Unstarted Instance, then its first start | Online `identity` names the configured Target Repository. |
 
 ## 15. Conformance
 
 A producer or consumer is compatible when it passes the conformance suite of the tag it pins, whether or not it uses the shared library.
 
-- **Producer suite.** Black-box scenarios run against a producer container, shipped as `python -m agent_operator_contract.producer_suite --harness <harness>`. Each engine supplies a **Conformance Harness** that drives its own fakes (provider, GitHub) and its own container through the control API in §15.1: make an issue eligible, hold an Attempt at a named point, finish an Attempt with a given native outcome, crash the process, stop the container, make the tracker unreadable, and the rest. The suite covers every row of §14, every operation in §6 including `unsupported` for each unadvertised capability, Offline Read and the Probe, and validates every reply against the JSON Schemas. Each scenario has a stable identifier and reports `PASS`, `FAIL` or `NOT RUN` with a reason; a scenario that needs an unadvertised capability or an `unsupported` harness verb does not run. `--capabilities` selects the capabilities requested at `setup`. `--expect-fail <id>` lists a known failure: it does not fail the run while it fails, and fails the run once it passes. `--require-all` makes a scenario that does not run fail the run.
+- **Producer suite.** Black-box scenarios run against a producer container, shipped as `python -m agent_operator_contract.producer_suite --harness <harness>`. Each engine supplies a **Conformance Harness** that drives its own fakes (provider, GitHub) and its own container through the control API in §15.1: make an issue eligible, hold an Attempt at a named point, finish an Attempt with a given native outcome, crash the process, stop the container, make the tracker unreadable, and the rest. The suite covers every row of §14, every operation in §6 including `unsupported` for each unadvertised capability, Offline Read and the Probe, and validates every reply against the JSON Schemas. Each scenario has a stable identifier and reports `PASS`, `FAIL` or `NOT RUN` with a reason; a scenario that needs an unadvertised capability or an `unsupported` harness verb does not run. `--capabilities` selects the capabilities requested at `setup`. `--expect-fail <id>` lists a known failure: it does not fail the run while it fails, and fails the run once it passes. `--require-all` makes a scenario that does not run fail the run. The Unstarted Instance scenarios run last, on a second instance that `setup` creates with `started: false` after the first is torn down; a harness that answers `unsupported` to it makes them not run.
 - **Consumer suite.** Recorded fixtures `{argv, exit_code, stdout, stderr}` (see [`fixtures/agentctl/`](../src/agent_operator_contract/fixtures/agentctl/), shipped as package data so consumers load them from the installed package) and a fake `agentctl` that replays them. A consumer passes when it classifies every fixture correctly: success, replay, rejection, `unsupported`, contract mismatch, not found, ambiguous outcome, malformed stdout. The expected classification of each fixture is recorded in the `index.json` next to them.
 - **Coverage gates.** This repository's CI keeps both suites complete: every `error.code` and every exit code of §4 appears in at least one fixture; every `instance.state` has a Status Snapshot fixture; every row of §14 and every operation of §6 maps to a producer scenario; and the producer suite passes against the stub producer in this repository with every capability advertised, `--require-all` and no expected failures.
 - Engines and consumers run both from the same pinned tag in their own CI, without copying fixtures.
@@ -678,17 +700,17 @@ Each engine supplies a **Conformance Harness**: an executable that runs on the h
 - Exit codes mirror the contract's classes: `0` for `ok:true`, `1` for `failed`, `2` for `usage`, `3` for `unsupported`.
 
 ```json
-{"harness": "1.2", "verb": "hold", "ok": true,
+{"harness": "1.3", "verb": "hold", "ok": true,
  "result": {"point": "before-claim", "attempt_id": null}}
 ```
 
 ```json
-{"harness": "1.2", "verb": "hold", "ok": false,
+{"harness": "1.3", "verb": "hold", "ok": false,
  "error": {"code": "unsupported", "message": "this engine cannot pause after the outcome is recorded",
            "details": {"what": "hold-point", "name": "after-outcome"}}}
 ```
 
-- `harness` is the harness protocol's `major.minor`, currently `1.2`. Version 1.2 adds the verb `set-tracker` and the `unsupported` value `tracker-state`. A minor adds verbs or optional parameters; it never removes or retypes a field, never changes a meaning, and never makes an optional parameter required.
+- `harness` is the harness protocol's `major.minor`, currently `1.3`. Version 1.2 adds the verb `set-tracker` and the `unsupported` value `tracker-state`; version 1.3 adds `setup`'s optional parameter `started` and the `unsupported` value `parameter`. A minor adds verbs or optional parameters; it never removes or retypes a field, never changes a meaning, and never makes an optional parameter required.
 - `verb` echoes the invoked verb. It is absent only when the invocation named no verb; a `usage` reply to an unknown verb echoes it as given.
 - The request and reply shapes below are described in prose; [`harness-request.schema.json`](../src/agent_operator_contract/schemas/harness-request.schema.json) and [`harness-reply.schema.json`](../src/agent_operator_contract/schemas/harness-reply.schema.json) are their normative machine-readable form. The examples under [`fixtures/harness/`](../src/agent_operator_contract/fixtures/harness/) and the negatives under [`fixtures/negative/`](../src/agent_operator_contract/fixtures/negative/) (`harness-request-*`, `harness-reply-*`) are checked against both the schemas and the shared library in CI, like the other documents.
 - Requests are strict and replies are lenient: a harness MUST reject unknown parameters with `usage`, so suite typos fail loudly, while the suite MUST ignore unknown `result` and `details` keys, so a minor can add fields.
@@ -701,7 +723,7 @@ Each engine supplies a **Conformance Harness**: an executable that runs on the h
 | 2 | `usage` | Malformed invocation: no verb, an unknown verb, an argv/document verb mismatch, unparsable JSON, parameters that fail the request schema. Nothing was steered. |
 | 3 | `unsupported` | The engine cannot do this. |
 
-An `unsupported` reply MUST name what is not supported in `details`: `details.what` is one of `verb`, `hold-point`, `crash-point`, `native-outcome`, `capability` or `tracker-state`, and `details.name` is the unsupported value. A harness MAY list what it does support under further `details` keys. A scenario that depends on an `unsupported` answer is reported as not run, never as passed. `failed` and `usage` fail the scenario: they mean the harness or the suite is broken, not that the engine lacks a feature.
+An `unsupported` reply MUST name what is not supported in `details`: `details.what` is one of `verb`, `hold-point`, `crash-point`, `native-outcome`, `capability`, `tracker-state` or `parameter` (an optional parameter the harness cannot honour), and `details.name` is the unsupported value, or the parameter's name for `parameter`. A harness MAY list what it does support under further `details` keys. A scenario that depends on an `unsupported` answer is reported as not run, never as passed. `failed` and `usage` fail the scenario: they mean the harness or the suite is broken, not that the engine lacks a feature.
 
 #### Verbs
 
@@ -709,7 +731,7 @@ The harness manages one current instance: `setup` fails with `failed` while one 
 
 | Verb | `params` | Successful `result` |
 | --- | --- | --- |
-| `setup` | `{repository, capabilities?, config?}` | `{container, image, volumes: [{name, path}], exec_user, repository, capabilities}` |
+| `setup` | `{repository, capabilities?, config?, started?}` | `{container, image, volumes: [{name, path}], exec_user, repository, capabilities}` |
 | `teardown` | `{}` | `{removed}` |
 | `set-issue` | `{issue, eligible, title?}` | `{issue, eligible}` |
 | `hold` | `{point, phase?, scope?}` | `{point, attempt_id}` |
@@ -726,7 +748,7 @@ The harness manages one current instance: `setup` fails with `failed` while one 
 | `fail-finalization` | `{}` | `{armed: true}` |
 | `set-tracker` | `{state, reason?}` | `{state}` |
 
-- **`setup`** creates a fresh state volume and starts the instance from the engine's image with its fakes: no active Attempt, Intake open. It reports the six discovery facts: the container (name or ID), the image ID (as used for Offline Read), every volume as `{name, path}` with the in-container mount path, the exec user (never `root`), the Target Repository, and the advertised Operator Capabilities. `capabilities` asks the harness to enable that subset when the engine can toggle capabilities; an engine-fixed set is reported as-is. A request the harness cannot honour answers `unsupported` with `details.what: "capability"`. `config` carries opaque engine knobs; only `native.*` keys are allowed.
+- **`setup`** creates a fresh state volume and, unless `started` is `false`, starts the instance from the engine's image with its fakes: no active Attempt, Intake open. It reports the six discovery facts: the container (name or ID), the image ID (as used for Offline Read), every volume as `{name, path}` with the in-container mount path, the exec user (never `root`), the Target Repository, and the advertised Operator Capabilities. `capabilities` asks the harness to enable that subset when the engine can toggle capabilities; an engine-fixed set is reported as-is. A request the harness cannot honour answers `unsupported` with `details.what: "capability"`. `config` carries opaque engine knobs; only `native.*` keys are allowed. `started` (since 1.3) defaults to `true`. With `started: false` the harness creates the container and its fresh state volume without ever starting the engine, an **Unstarted Instance** (§12.1), and reports the same discovery facts; `repository` is the one the instance is configured with. A harness that cannot honour it answers `unsupported` with `details.what: "parameter"` and `details.name: "started"`, and the scenarios that depend on it do not run. `start-container` then starts the engine for the first time.
 - **`set-issue`** marks the fake issue `issue` (an integer `>= 1`) eligible or ineligible for selection. `title` is display text. An eligible issue that no active or Retained Attempt holds is counted and listed by `queue list` (§7.7).
 - **`hold`** pauses the next or the active Attempt at `point`. `scope` selects which: `next` holds the next Attempt even when one is active, `active` requires one (else `failed`); the default holds the active Attempt when one exists, else the next. The reply's `attempt_id` is the held Attempt, or null when the hold is armed for an Attempt that does not exist yet.
 

@@ -39,6 +39,7 @@ def _idle_snapshot() -> dict[str, Any]:
         "status-paused",
         "status-simple-coding-agent",
         "offline-status-halted",
+        "offline-status-unstarted",
     ],
 )
 def test_strict_parses_every_positive_snapshot(name: str) -> None:
@@ -150,6 +151,33 @@ def test_strict_requires_null_started_at_offline() -> None:
     broken["identity"]["process_started_at"] = "2026-11-06T08:00:00Z"
 
     with pytest.raises(status.StatusError):
+        status.parse_status_strict(broken)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_null_repository_parses_offline_as_none(strict: bool) -> None:
+    parsed = status.parse_status(_snapshot("offline-status-unstarted"), strict=strict)
+
+    assert parsed.identity.repository is None
+    assert parsed.identity.mode == "offline"
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_null_repository_is_rejected_online(strict: bool) -> None:
+    broken = copy.deepcopy(_idle_snapshot())
+    broken["identity"]["repository"] = None
+
+    with pytest.raises(status.StatusError, match="null only offline"):
+        status.parse_status(broken, strict=strict)
+
+
+@pytest.mark.parametrize("mode", ["online", "offline"])
+def test_empty_repository_is_rejected_in_both_modes(mode: str) -> None:
+    snapshot = _snapshot("offline-status-unstarted" if mode == "offline" else "status-idle")
+    broken = copy.deepcopy(snapshot)
+    broken["identity"]["repository"] = ""
+
+    with pytest.raises(status.StatusError, match="owner/name"):
         status.parse_status_strict(broken)
 
 

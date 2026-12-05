@@ -5383,6 +5383,223 @@ def scenario_probe_while_running(
     return ScenarioOutcome(scenario_id, "passed")
 
 
+UNSTARTED_MINOR = 4
+"""The contract minor that introduced ``repository: null`` (spec sections 5.2 and 12.1)."""
+
+UNSTARTED_ATTEMPT_ID = "attempt-unstarted-unknown"
+"""An Attempt ID no Unstarted Instance can know: its volume records no Attempt."""
+
+
+def _check_unstarted_identity(identity: object, ctx: SuiteContext, label: str) -> list[str]:
+    """Check the offline ``identity`` of an Unstarted Instance (spec section 12.1, 1.4).
+
+    ``backend`` and ``agent_version`` come from the image, ``repository`` is
+    null because the volume records none, and ``capabilities`` are those the
+    producer would advertise online, possibly without any that depend on
+    configuration it cannot read offline: a subset of the setup's set.
+    """
+    if not isinstance(identity, dict):
+        return [f"{label} must be an object"]
+    problems = documents.validate_identity(identity)
+    if problems:
+        return [f"{label}: {problem}" for problem in problems]
+    mismatches = []
+    if identity.get("mode") != "offline":
+        mismatches.append(f"{label} mode {identity.get('mode')!r} != 'offline'")
+    if identity.get("repository") is not None:
+        mismatches.append(
+            f"{label} repository must be null for an Unstarted Instance, got"
+            f" {identity.get('repository')!r}: its volume records no Target Repository"
+        )
+    contract = identity.get("contract")
+    if not isinstance(contract, dict) or contract.get("major") != CONTRACT_MAJOR:
+        mismatches.append(f"{label} contract {contract!r} is not major {CONTRACT_MAJOR}")
+    elif identity.get("repository") is None and contract.get("minor", 0) < UNSTARTED_MINOR:
+        mismatches.append(
+            f"{label} answers repository null under contract minor {contract.get('minor')!r};"
+            f" null needs minor {UNSTARTED_MINOR} or later"
+        )
+    capabilities = identity.get("capabilities")
+    if not isinstance(capabilities, list) or capabilities != sorted(capabilities):
+        mismatches.append(f"{label} capabilities {capabilities!r} are not sorted")
+    elif not set(capabilities) <= set(ctx.capabilities):
+        extra = sorted(set(capabilities) - set(ctx.capabilities))
+        mismatches.append(f"{label} advertises {extra!r}, which the instance does not advertise")
+    return mismatches
+
+
+def _check_unstarted_status(stdout: str, exit_code: int, ctx: SuiteContext) -> list[str]:
+    """Check the offline ``status`` of an Unstarted Instance (spec section 12.1, 1.4)."""
+    problems = _check_ok_result(stdout, exit_code)
+    if problems:
+        return [f"status: {problem}" for problem in problems]
+    snapshot = json.loads(stdout)["result"]
+    problems = documents.validate_status(snapshot)
+    if problems:
+        return [f"status: {problem}" for problem in problems]
+    mismatches = _check_unstarted_identity(snapshot["identity"], ctx, "status identity")
+    expected_instance = {"state": "stopped", "startup_check": None, "last_halt": None}
+    for key, want in expected_instance.items():
+        if snapshot["instance"].get(key) != want:
+            mismatches.append(
+                f"status instance.{key} {snapshot['instance'].get(key)!r} != {want!r}"
+            )
+    expected_intake = {"state": "open", "pending_stop": None, "stop_plan": None, "priority": None}
+    for key, want in expected_intake.items():
+        if snapshot["intake"].get(key) != want:
+            mismatches.append(f"status intake.{key} {snapshot['intake'].get(key)!r} != {want!r}")
+    expected_top: dict[str, Any] = {
+        "current_attempt": None,
+        "last_finished": None,
+        "recent_commands": [],
+        "recent_events": [],
+        "truncated": False,
+    }
+    for key, want in expected_top.items():
+        if snapshot.get(key) != want:
+            mismatches.append(f"status {key} {snapshot.get(key)!r} != {want!r}")
+    return mismatches
+
+
+def _run_unstarted_read(
+    ctx: SuiteContext, scenario_id: str, agentctl_argv: list[str]
+) -> DockerResult | ScenarioOutcome:
+    """One Offline Read of the Unstarted Instance; binary stdout is a failure, not a crash."""
+    try:
+        return _exec_offline(ctx, scenario_id, agentctl_argv)
+    except UnicodeDecodeError:
+        return ScenarioOutcome(
+            scenario_id, "failed", f"{' '.join(agentctl_argv[3:])} wrote binary stdout"
+        )
+
+
+def scenario_unstarted_offline_reads(ctx: SuiteContext) -> ScenarioOutcome:
+    """Offline Read of an Unstarted Instance gives the normative answers (spec 12.1, 1.4).
+
+    The instance was created by ``setup`` with ``started: false``, so its
+    engine never ran on its fresh volume. ``identity`` answers
+    ``repository: null``, ``status`` a stopped snapshot with nothing
+    recorded, ``attempts list`` no Attempts, and ``command``, ``attempts
+    show`` and ``attempts export`` answer ``not_found``. Every reply is
+    validated against the schemas.
+    """
+    scenario_id = "unstarted-offline-reads"
+    if not ctx.image:
+        return ScenarioOutcome(scenario_id, "not_run", "harness setup did not report an image")
+    offline = ["--contract", "1", "--offline"]
+    answered = _run_unstarted_read(ctx, scenario_id, [*offline, "identity"])
+    if isinstance(answered, ScenarioOutcome):
+        return answered
+    problems = _check_ok_result(answered.stdout, answered.exit_code)
+    if not problems:
+        identity = json.loads(answered.stdout)["result"]
+        problems = _check_unstarted_identity(identity, ctx, "identity")
+    if problems:
+        return ScenarioOutcome(scenario_id, "failed", "; ".join(problems))
+    answered = _run_unstarted_read(ctx, scenario_id, [*offline, "status"])
+    if isinstance(answered, ScenarioOutcome):
+        return answered
+    problems = _check_unstarted_status(answered.stdout, answered.exit_code, ctx)
+    if problems:
+        return ScenarioOutcome(scenario_id, "failed", "; ".join(problems))
+    answered = _run_unstarted_read(ctx, scenario_id, [*offline, "attempts", "list"])
+    if isinstance(answered, ScenarioOutcome):
+        return answered
+    problems = _check_attempts_list_result(answered.stdout, answered.exit_code)
+    if not problems:
+        listed = json.loads(answered.stdout)["result"]
+        if listed != {"attempts": [], "next_cursor": None}:
+            problems = [f"attempts list must be empty with no cursor, got {listed!r}"]
+    if problems:
+        return ScenarioOutcome(scenario_id, "failed", f"attempts list: {'; '.join(problems)}")
+    for operation in (
+        ["command", _new_request_id()],
+        ["attempts", "show", UNSTARTED_ATTEMPT_ID],
+        ["attempts", "export", UNSTARTED_ATTEMPT_ID],
+    ):
+        answered = _run_unstarted_read(ctx, scenario_id, [*offline, *operation])
+        if isinstance(answered, ScenarioOutcome):
+            return answered
+        problems = _check_error(answered.stdout, answered.exit_code, "not_found")
+        if problems:
+            label = " ".join(operation[:2] if operation[0] == "attempts" else operation[:1])
+            return ScenarioOutcome(scenario_id, "failed", f"{label}: {'; '.join(problems)}")
+    return ScenarioOutcome(scenario_id, "passed")
+
+
+def scenario_unstarted_probe_queue_list(ctx: SuiteContext) -> ScenarioOutcome:
+    """A Probe of an Unstarted Instance answers ``queue list`` and writes nothing.
+
+    As for any stopped instance (spec section 12.2), the consumer reads
+    ``identity`` offline first and probes only when it lists ``queue``; it
+    does not need the Target Repository to do so. The probed ``queue list``
+    must be a valid QueueList whose items name the configured Target
+    Repository, and the volumes must be unchanged afterwards.
+    """
+    scenario_id = "unstarted-probe-queue-list"
+    gated = _require_capability(ctx, scenario_id, "queue")
+    if gated is not None:
+        return gated
+    if not ctx.image:
+        return ScenarioOutcome(scenario_id, "not_run", "harness setup did not report an image")
+    if not ctx.volumes:
+        return ScenarioOutcome(scenario_id, "not_run", "harness setup did not report volumes")
+    answered = _run_unstarted_read(ctx, scenario_id, ["--contract", "1", "--offline", "identity"])
+    if isinstance(answered, ScenarioOutcome):
+        return answered
+    problems = _check_ok_result(answered.stdout, answered.exit_code)
+    if problems:
+        return ScenarioOutcome(scenario_id, "failed", f"offline identity: {'; '.join(problems)}")
+    if "queue" not in json.loads(answered.stdout)["result"].get("capabilities", []):
+        return ScenarioOutcome(
+            scenario_id,
+            "not_run",
+            "the offline identity of the Unstarted Instance does not advertise 'queue'",
+        )
+    target, problem = _probe_target(ctx, scenario_id)
+    if problem is not None or target is None:
+        return problem or ScenarioOutcome(scenario_id, "failed", "no probe target")
+    try:
+        before = _volume_digest(ctx)
+    except (OSError, tarfile.TarError, subprocess.TimeoutExpired) as exc:
+        return ScenarioOutcome(scenario_id, "failed", f"cannot read the volumes: {exc}")
+    probed = _probe(ctx, scenario_id, target, PROBE_QUEUE_ARGV)
+    if isinstance(probed, ScenarioOutcome):
+        return probed
+    problems = _check_queue_list(probed.stdout, probed.exit_code, ctx)
+    if problems:
+        return ScenarioOutcome(scenario_id, "failed", f"probe queue list: {'; '.join(problems)}")
+    try:
+        after = _volume_digest(ctx)
+    except (OSError, tarfile.TarError, subprocess.TimeoutExpired) as exc:
+        return ScenarioOutcome(scenario_id, "failed", f"cannot read the volumes: {exc}")
+    if after != before:
+        return ScenarioOutcome(scenario_id, "failed", "the probe changed the state volume")
+    return ScenarioOutcome(scenario_id, "passed")
+
+
+def scenario_unstarted_start_identity(
+    ctx: SuiteContext, harness_cmd: Sequence[str]
+) -> ScenarioOutcome:
+    """Once started, an Unstarted Instance names its Target Repository online.
+
+    ``start-container`` runs the engine for the first time; the online
+    ``identity`` must name the Target Repository the harness configured,
+    like any running instance (spec sections 7.1 and 12.1).
+    """
+    scenario_id = "unstarted-start-identity"
+    _, outcome = _harness(ctx, harness_cmd, scenario_id, "start-container", {})
+    if outcome is not None:
+        return outcome
+    answered = _exec(scenario_id, ["--contract", "1", "identity"], ctx)
+    if isinstance(answered, ScenarioOutcome):
+        return answered
+    problems = _check_identity(answered.stdout, answered.exit_code, ctx)
+    if problems:
+        return ScenarioOutcome(scenario_id, "failed", "; ".join(problems))
+    return ScenarioOutcome(scenario_id, "passed")
+
+
 SCENARIOS: tuple[Scenario, ...] = (
     Scenario("identity", "online identity matches the harness setup"),
     Scenario("status", "online status validates and matches the harness setup"),
@@ -5529,8 +5746,32 @@ SCENARIOS: tuple[Scenario, ...] = (
         "probe-while-running",
         "a probe of a running container is refused by the client and the producer",
     ),
+    Scenario(
+        "unstarted-offline-reads",
+        "offline read of an Unstarted Instance answers repository null and nothing recorded",
+    ),
+    Scenario(
+        "unstarted-probe-queue-list",
+        "a probe of an Unstarted Instance answers its queue list and writes nothing",
+    ),
+    Scenario(
+        "unstarted-start-identity",
+        "an Unstarted Instance names its configured Target Repository once started",
+    ),
 )
 """Every scenario of this suite version, with stable identifiers."""
+
+UNSTARTED_SCENARIO_IDS: tuple[str, ...] = (
+    "unstarted-offline-reads",
+    "unstarted-probe-queue-list",
+    "unstarted-start-identity",
+)
+"""The scenarios run on a second instance that ``setup`` creates with ``started: false``.
+
+They run after the first instance's ``teardown``, in this order: the
+Offline Read and the Probe while the engine has never run, then its first
+start (spec section 15.1, harness protocol 1.3).
+"""
 
 
 def scenario_ids() -> list[str]:
@@ -5568,6 +5809,9 @@ SECTION_14_COVERAGE: dict[str, tuple[str, ...]] = {
     "Probe of any operation other than `queue list`": ("probe-unsupported",),
     "Probe while the container is running": ("probe-while-running",),
     "Probe of a stopped instance, then its state volume": ("probe-writes-nothing",),
+    "Offline Read of an Unstarted Instance": ("unstarted-offline-reads",),
+    "Probe of an Unstarted Instance": ("unstarted-probe-queue-list",),
+    "Unstarted Instance, then its first start": ("unstarted-start-identity",),
 }
 """Which scenarios cover each row of spec section 14, keyed by the row's first cell.
 
@@ -5576,15 +5820,41 @@ spec table, so a new row without a scenario fails the build.
 """
 
 OPERATION_COVERAGE: dict[str, tuple[str, ...]] = {
-    "identity": ("identity", "offline-reads"),
-    "status": ("status", "status-during-lock", "snapshot-bounds", "offline-reads"),
-    "command <request-id>": ("command-found", "command-not-found", "offline-reads"),
-    "attempts list [--limit N] [--before <cursor>]": ("attempts-list-paging", "offline-reads"),
-    "attempts show <attempt-id>": ("attempts-show", "attempts-not-found", "offline-reads"),
+    "identity": (
+        "identity",
+        "offline-reads",
+        "unstarted-offline-reads",
+        "unstarted-start-identity",
+    ),
+    "status": (
+        "status",
+        "status-during-lock",
+        "snapshot-bounds",
+        "offline-reads",
+        "unstarted-offline-reads",
+    ),
+    "command <request-id>": (
+        "command-found",
+        "command-not-found",
+        "offline-reads",
+        "unstarted-offline-reads",
+    ),
+    "attempts list [--limit N] [--before <cursor>]": (
+        "attempts-list-paging",
+        "offline-reads",
+        "unstarted-offline-reads",
+    ),
+    "attempts show <attempt-id>": (
+        "attempts-show",
+        "attempts-not-found",
+        "offline-reads",
+        "unstarted-offline-reads",
+    ),
     "attempts export <attempt-id> [--path <path>]...": (
         "budget-export",
         "export-torn-read",
         "offline-reads",
+        "unstarted-offline-reads",
     ),
     "stop": ("stop-replay", "stop-before-claim-crash", "stop-after-claim-sigterm"),
     "stop --after N": ("stop-after-invalid", "stop-after-restart"),
@@ -5606,6 +5876,7 @@ OPERATION_COVERAGE: dict[str, tuple[str, ...]] = {
         "probe-unsupported",
         "probe-writes-nothing",
         "probe-while-running",
+        "unstarted-probe-queue-list",
     ),
 }
 """Which scenarios exercise each operation of spec section 6, keyed by its table cell.
@@ -5760,8 +6031,92 @@ def _parse_expect_fail(values: Sequence[str]) -> list[str]:
     return wanted
 
 
+def _context_from_setup(
+    result: dict[str, Any],
+    *,
+    repository: str,
+    capabilities: Sequence[str],
+    docker: str,
+    timeout: float,
+) -> SuiteContext:
+    """Build the suite context from a successful harness ``setup`` result."""
+    raw_volumes = result.get("volumes", ())
+    volumes = tuple(
+        {"name": str(item.get("name", "")), "path": str(item.get("path", ""))}
+        for item in raw_volumes
+        if isinstance(item, dict)
+    )
+    return SuiteContext(
+        container=str(result.get("container", "")),
+        exec_user=str(result.get("exec_user", "")),
+        repository=str(result.get("repository", repository)),
+        capabilities=list(result.get("capabilities", capabilities)),
+        docker=docker,
+        timeout=timeout,
+        image=str(result.get("image", "")),
+        volumes=volumes,
+    )
+
+
+def _unstarted_outcomes(status: ScenarioStatus, detail: str) -> list[ScenarioOutcome]:
+    return [ScenarioOutcome(scenario_id, status, detail) for scenario_id in UNSTARTED_SCENARIO_IDS]
+
+
+def run_unstarted(
+    harness_cmd: Sequence[str],
+    *,
+    repository: str,
+    capabilities: Sequence[str],
+    docker: str = "docker",
+    timeout: float = 30.0,
+) -> tuple[list[ScenarioOutcome], HarnessResult | None]:
+    """Run the Unstarted Instance scenarios on an instance of their own.
+
+    ``setup`` with ``started: false`` (harness protocol 1.3) creates the
+    container and its fresh state volume without starting the engine. A
+    harness that answers ``unsupported`` makes every Unstarted Instance
+    scenario not run; a broken ``setup`` fails them. The instance is torn
+    down afterwards; the ``teardown`` result is returned, or ``None`` when
+    there was nothing to tear down.
+    """
+    setup = _call_harness(
+        harness_cmd,
+        "setup",
+        {"repository": repository, "capabilities": list(capabilities), "started": False},
+        timeout,
+    )
+    if setup.status == "unsupported":
+        return _unstarted_outcomes(
+            "not_run", f"harness cannot create an Unstarted Instance ({setup.detail})"
+        ), None
+    if setup.status != "ok" or setup.result is None:
+        return _unstarted_outcomes(
+            "failed", f"harness setup with started: false failed: {setup.detail}"
+        ), None
+    ctx = _context_from_setup(
+        setup.result,
+        repository=repository,
+        capabilities=capabilities,
+        docker=docker,
+        timeout=timeout,
+    )
+    try:
+        outcomes = [
+            scenario_unstarted_offline_reads(ctx),
+            scenario_unstarted_probe_queue_list(ctx),
+            scenario_unstarted_start_identity(ctx, harness_cmd),
+        ]
+    finally:
+        teardown = _call_harness(harness_cmd, "teardown", {}, timeout)
+    return outcomes, teardown
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """Set up, run every scenario, tear down and report."""
+    """Set up, run every scenario, tear down and report.
+
+    The Unstarted Instance scenarios run last, on a second instance that
+    ``setup`` creates with ``started: false`` once the first is torn down.
+    """
     args = build_parser().parse_args(argv)
     harness_cmd = [args.harness]
     capabilities = [piece.strip() for piece in args.capabilities.split(",") if piece.strip()]
@@ -5775,33 +6130,40 @@ def main(argv: Sequence[str] | None = None) -> int:
     if setup.status != "ok" or setup.result is None:
         print(f"FAIL setup: {setup.detail}")
         return 1
-    raw_volumes = setup.result.get("volumes", ())
-    volumes = tuple(
-        {"name": str(item.get("name", "")), "path": str(item.get("path", ""))}
-        for item in raw_volumes
-        if isinstance(item, dict)
-    )
-    ctx = SuiteContext(
-        container=str(setup.result.get("container", "")),
-        exec_user=str(setup.result.get("exec_user", "")),
-        repository=str(setup.result.get("repository", args.repository)),
-        capabilities=list(setup.result.get("capabilities", capabilities)),
+    ctx = _context_from_setup(
+        setup.result,
+        repository=args.repository,
+        capabilities=capabilities,
         docker=args.docker,
         timeout=args.timeout,
-        image=str(setup.result.get("image", "")),
-        volumes=volumes,
     )
     try:
         outcomes = run_all(ctx, harness_cmd)
     finally:
         teardown = _call_harness(harness_cmd, "teardown", {}, args.timeout)
+    teardowns = [teardown]
+    if teardown.status == "ok":
+        unstarted, unstarted_teardown = run_unstarted(
+            harness_cmd,
+            repository=args.repository,
+            capabilities=capabilities,
+            docker=args.docker,
+            timeout=args.timeout,
+        )
+        outcomes.extend(unstarted)
+        if unstarted_teardown is not None:
+            teardowns.append(unstarted_teardown)
+    else:
+        outcomes.extend(_unstarted_outcomes("not_run", "the first instance could not be torn down"))
     lines, exit_code = apply_expect_fail(
         outcomes, _parse_expect_fail(args.expect_fail), require_all=args.require_all
     )
     for line in lines:
         print(line)
-    if teardown.status != "ok":
-        print(f"FAIL teardown: {teardown.detail}")
+    failed_teardowns = [result for result in teardowns if result.status != "ok"]
+    for result in failed_teardowns:
+        print(f"FAIL teardown: {result.detail}")
+    if failed_teardowns:
         return 1
     return exit_code
 

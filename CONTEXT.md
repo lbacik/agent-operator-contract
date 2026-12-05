@@ -8,6 +8,10 @@ The language shared by coding-agent engines that can be managed interchangeably 
 One running or stopped engine container that carries the contract's discovery metadata and manages exactly one Target Repository.
 _Avoid_: agent (ambiguous with the engine and the model), worker, container
 
+**Unstarted Instance**:
+A Managed Instance whose state volume holds no Target Repository recorded by its engine: the engine has never run on it, or stopped before recording one. Read offline, it names no Target Repository.
+_Avoid_: fresh volume, new worker, never-started worker
+
 **Fleet**:
 The set of Managed Instances discoverable on one Docker host through the contract's discovery metadata, regardless of backend. A Fleet implies no Claim coordination; its members may share a Target Repository, and whether they may is the deployment's decision.
 _Avoid_: pool

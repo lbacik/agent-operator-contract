@@ -40,13 +40,13 @@ A consumer passes the consumer suite when it classifies every fixture as `index.
 
 | Area | Fixtures |
 | --- | --- |
-| Identity | `identity` |
-| Status Snapshot, one per `instance.state` | `status-starting`, `status-idle`, `status-active`, `status-draining`, `status-paused`, `status-recovering`, `status-recovering-retained` (Retained Attempt), `offline-status-halted` (`stopped`), plus `status-simple-coding-agent` for the second backend's shape, `status-active-1-1` for a contract 1.1 snapshot (`budget.by_origin`, `context_threshold`, Sub-agent counts) and `status-active-1-2-token-buckets` for a contract 1.2 snapshot whose disjoint token buckets sum to `budget.raw_tokens` |
+| Identity | `identity`, `offline-identity-unstarted` (an Unstarted Instance read offline: `repository: null`, since 1.4) |
+| Status Snapshot, one per `instance.state` | `status-starting`, `status-idle`, `status-active`, `status-draining`, `status-paused`, `status-recovering`, `status-recovering-retained` (Retained Attempt), `offline-status-halted` (`stopped`), `offline-status-unstarted` (`stopped`, an Unstarted Instance with `identity.repository: null`, since 1.4), plus `status-simple-coding-agent` for the second backend's shape, `status-active-1-1` for a contract 1.1 snapshot (`budget.by_origin`, `context_threshold`, Sub-agent counts) and `status-active-1-2-token-buckets` for a contract 1.2 snapshot whose disjoint token buckets sum to `budget.raw_tokens` |
 | `command` read | `command-found`, `command-not-found` |
 | Core mutations | `stop-accepted`, `stop-replayed`, `resume-accepted` |
 | Capability mutations | `stop-after-accepted`, `next-issue-accepted`, `handoff-accepted`, `handoff-completed`, `handoff-rejected`, `recovery-retry-completed`, `recovery-retry-not-found`, `recovery-retry-rejected`, `recovery-release-completed`, `recovery-release-not-found`, `recovery-release-rejected`, `errors-reset-completed`, `errors-reset-rejected` |
 | Attempt Archives | `attempts-list`, `attempts-list-paged`, `attempts-show-sealed`, `attempts-show-unsealed`, `attempts-not-found`, `attempts-export-not-found`, plus `attempts-show-tool-calls` for a contract 1.2 manifest (tool calls paired with their results by `call_id`, model outputs, a Sub-agent conversation, an interrupted call) |
-| Offline Read | `offline-status-halted`, `offline-identity-running` (`rejected` / `instance_running`) |
+| Offline Read | `offline-status-halted`, `offline-identity-running` (`rejected` / `instance_running`), `offline-identity-unstarted` and `offline-status-unstarted` (an Unstarted Instance, since 1.4) |
 | Queue (since 1.3) | `queue-list` (a whole read), `queue-list-truncated` (`--limit` caps `items`, not `count`), `queue-list-incomplete` (`complete: false`), `queue-list-unavailable` (exit 8, `unavailable` with `details.reason`), `queue-list-offline` and `queue-list-unsupported` (`unsupported`) |
 | Probe (since 1.3) | `queue-list-probe` (`queue list` of a stopped instance through `--probe` and `--`), `queue-list-probe-unsupported` (any other operation under `--probe` is `unsupported` with `details.mode: "probe"`), `queue-list-probe-running` (`rejected` / `instance_running`) |
 | Rejections | `rejected`, `repository-mismatch`, `payload-mismatch`, `invalid-argument`, `invalid-argument-after-0`, `usage`, `internal-not-stored` |

@@ -8,7 +8,7 @@
     "harness": {
       "type": "string",
       "pattern": "^[0-9]+\\.[0-9]+$",
-      "description": "The harness protocol version, e.g. 1.2."
+      "description": "The harness protocol version, e.g. 1.3."
     },
     "verb": {
       "type": "string",
@@ -37,11 +37,11 @@
         },
         "details": {
           "type": "object",
-          "description": "For unsupported: what (verb, hold-point, crash-point, native-outcome, capability or tracker-state) and name. Extra keys (for example the supported values) are allowed.",
+          "description": "For unsupported: what (verb, hold-point, crash-point, native-outcome, capability, tracker-state or parameter) and name. Extra keys (for example the supported values) are allowed.",
           "properties": {
             "what": {
               "type": "string",
-              "enum": ["verb", "hold-point", "crash-point", "native-outcome", "capability", "tracker-state"]
+              "enum": ["verb", "hold-point", "crash-point", "native-outcome", "capability", "tracker-state", "parameter"]
             },
             "name": {
               "type": "string"

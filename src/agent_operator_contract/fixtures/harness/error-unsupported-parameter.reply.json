@@ -1,0 +1,13 @@
+{
+  "harness": "1.3",
+  "verb": "setup",
+  "ok": false,
+  "error": {
+    "code": "unsupported",
+    "message": "this engine cannot create an instance without starting it",
+    "details": {
+      "what": "parameter",
+      "name": "started"
+    }
+  }
+}

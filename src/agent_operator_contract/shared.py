@@ -26,7 +26,7 @@ from typing import Any
 
 from agent_operator_contract import CONTRACT_MAJOR, documents
 
-CONTRACT_MINOR = 3
+CONTRACT_MINOR = 4
 """The contract minor this library speaks (spec section 5)."""
 
 CONTRACT_VERSION = f"{CONTRACT_MAJOR}.{CONTRACT_MINOR}"

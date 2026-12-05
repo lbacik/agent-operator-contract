@@ -2892,3 +2892,63 @@ def test_queue_of_a_paused_instance_is_refused_with_no_run(
 
 def test_queue_list_probe_timeout_is_the_queue_list_default() -> None:
     assert client.timeout_for("queue-list") == client.QUEUE_LIST_TIMEOUT == 30.0
+
+
+def test_identity_of_an_unstarted_instance_renders_an_unknown_repository(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An Unstarted Instance names no Target Repository offline (spec section 12.1, 1.4)."""
+    env = _fixture_env(consumer_env, tmp_path, monkeypatch, ["offline-identity-unstarted"])
+    completed = _run_agentfleet(["identity", "web-2"], env)
+
+    assert completed.returncode == 0, completed.stderr
+    lines = completed.stdout.decode("utf-8").splitlines()
+    assert "repository: unknown (unstarted)" in lines
+    assert "mode: offline" in lines
+    assert not any(line.startswith("repository: None") for line in lines)
+
+
+def test_identity_of_an_unstarted_instance_keeps_null_in_json(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = _fixture_env(consumer_env, tmp_path, monkeypatch, ["offline-identity-unstarted"])
+    fixture = documents.load_fixture("offline-identity-unstarted")
+    completed = _run_agentfleet(["identity", "web-2", "--json"], env)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.decode("utf-8") == fixture["stdout"]
+    assert json.loads(completed.stdout)["result"]["repository"] is None
+
+
+def test_status_of_an_unstarted_instance_renders_an_unknown_repository(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = _fixture_env(consumer_env, tmp_path, monkeypatch, ["offline-status-unstarted"])
+    completed = _run_agentfleet(["status", "web-2"], env)
+
+    assert completed.returncode == 0, completed.stderr
+    lines = completed.stdout.decode("utf-8").splitlines()
+    assert "repository: unknown (unstarted)" in lines
+    assert "instance: stopped (observed 2026-11-06T10:00:00Z)" in lines
+
+
+def test_queue_of_an_unstarted_instance_probes_without_a_repository(
+    consumer_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A null repository blocks nothing: the Probe runs and no argv carries it."""
+    env = _probe_env(
+        consumer_env,
+        tmp_path,
+        monkeypatch,
+        ["queue-list-probe", "offline-identity-unstarted"],
+    )
+    completed = _run_agentfleet(["queue", "sleeper"], env)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.decode("utf-8").splitlines()[0] == "queue_count: 2 count (measured)"
+    runs = _run_argvs(_recorded(consumer_env))
+    assert [_agentctl_argvs_of_run(run) for run in runs] == [
+        OFFLINE_IDENTITY_ARGV,
+        PROBE_QUEUE_ARGV,
+    ]
+    assert not any(arg in ("None", "null", "") for run in runs for arg in run)

@@ -929,3 +929,49 @@ def test_harness_tracker_state_enums_match_library() -> None:
 
     assert request_states == list(documents.TRACKER_STATES)
     assert reply_states == list(documents.TRACKER_STATES)
+
+
+def _unstarted_identity() -> dict[str, Any]:
+    doc: dict[str, Any] = json.loads(documents.load_fixture("offline-identity-unstarted")["stdout"])
+    identity: dict[str, Any] = doc["result"]
+    return identity
+
+
+def test_identity_schema_accepts_null_repository_only_offline() -> None:
+    offline = _unstarted_identity()
+    online = dict(offline, mode="online", process_started_at="2026-11-06T08:00:00Z")
+
+    assert offline["repository"] is None
+    assert IDENTITY_VALIDATOR.is_valid(offline)
+    assert not IDENTITY_VALIDATOR.is_valid(online)
+
+
+@pytest.mark.parametrize("mode", ["online", "offline"])
+def test_identity_and_status_schemas_reject_an_empty_repository(mode: str) -> None:
+    identity = _unstarted_identity()
+    identity["repository"] = ""
+    if mode == "online":
+        identity["mode"] = "online"
+        identity["process_started_at"] = "2026-11-06T08:00:00Z"
+    snapshot: dict[str, Any] = json.loads(
+        documents.load_fixture("offline-status-unstarted")["stdout"]
+    )["result"]
+    snapshot["identity"] = identity
+    if mode == "online":
+        snapshot["instance"]["state"] = "idle"
+
+    assert not IDENTITY_VALIDATOR.is_valid(identity)
+    assert not STATUS_VALIDATOR.is_valid(snapshot)
+
+
+def test_status_schema_accepts_null_repository_only_offline() -> None:
+    snapshot: dict[str, Any] = json.loads(
+        documents.load_fixture("offline-status-unstarted")["stdout"]
+    )["result"]
+    online = json.loads(json.dumps(snapshot))
+    online["identity"]["mode"] = "online"
+    online["identity"]["process_started_at"] = "2026-11-06T08:00:00Z"
+    online["instance"]["state"] = "idle"
+
+    assert STATUS_VALIDATOR.is_valid(snapshot)
+    assert not STATUS_VALIDATOR.is_valid(online)

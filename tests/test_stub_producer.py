@@ -2909,3 +2909,164 @@ def test_stub_probe_follows_the_fake_tracker_and_the_capability(tmp_path: Path) 
     unadvertised = _run_agentctl(PROBE_ARGV, env)
     assert unadvertised.returncode == 3
     assert json.loads(unadvertised.stdout)["error"]["details"] == {"capability": "queue"}
+
+
+def _unstarted_env(tmp_path: Path, config: dict[str, Any] | None = None) -> dict[str, str]:
+    """An Offline Read environment over a volume the engine never ran on (spec 12.1)."""
+    env = _durable_env(tmp_path)
+    env.pop("CONTRACT_CAPABILITIES", None)
+    env.pop("CONTRACT_REPOSITORY", None)
+    if config is not None:
+        (tmp_path / "volume" / "agent-operator-contract.config.json").write_text(
+            json.dumps(config), encoding="utf-8"
+        )
+    return env
+
+
+def test_stub_offline_identity_of_an_unstarted_instance_names_no_repository(
+    tmp_path: Path,
+) -> None:
+    env = _unstarted_env(tmp_path, {"capabilities": ["queue", "stop-after"]})
+
+    answered = _run_agentctl(["--contract", "1", "--offline", "identity"], env)
+
+    assert answered.returncode == 0, answered.stdout
+    identity = json.loads(answered.stdout)["result"]
+    assert documents.validate_identity(identity) == []
+    assert identity["repository"] is None
+    assert identity["mode"] == "offline"
+    assert identity["process_started_at"] is None
+    assert identity["contract"] == {"major": CONTRACT_MAJOR, "minor": shared.CONTRACT_MINOR}
+    assert shared.CONTRACT_MINOR >= 4
+    assert identity["capabilities"] == ["queue", "stop-after"]
+
+
+def test_stub_offline_reads_of_an_unstarted_instance_give_the_normative_answers(
+    tmp_path: Path,
+) -> None:
+    env = _unstarted_env(tmp_path, {"capabilities": ["queue"]})
+
+    snapshot = json.loads(_run_agentctl(["--contract", "1", "--offline", "status"], env).stdout)[
+        "result"
+    ]
+    listed = _run_agentctl(["--contract", "1", "--offline", "attempts", "list"], env)
+    not_found = [
+        _run_agentctl(["--contract", "1", "--offline", *operation], env)
+        for operation in (
+            ["command", "req-unknown-1"],
+            ["attempts", "show", "attempt-unknown"],
+            ["attempts", "export", "attempt-unknown"],
+        )
+    ]
+
+    assert documents.validate_status(snapshot) == []
+    assert snapshot["identity"]["repository"] is None
+    assert snapshot["instance"]["state"] == "stopped"
+    assert snapshot["instance"]["startup_check"] is None
+    assert snapshot["instance"]["last_halt"] is None
+    assert snapshot["intake"]["state"] == "open"
+    for key in ("pending_stop", "stop_plan", "priority"):
+        assert snapshot["intake"][key] is None, key
+    assert snapshot["current_attempt"] is None
+    assert snapshot["last_finished"] is None
+    assert snapshot["recent_commands"] == []
+    assert snapshot["recent_events"] == []
+    assert snapshot["truncated"] is False
+    assert json.loads(listed.stdout)["result"] == {"attempts": [], "next_cursor": None}
+    for answered in not_found:
+        assert answered.returncode == 5, answered.stdout
+        assert json.loads(answered.stdout)["error"]["code"] == "not_found"
+
+
+def test_stub_online_identity_still_names_a_repository_without_configuration(
+    tmp_path: Path,
+) -> None:
+    env = _unstarted_env(tmp_path)
+
+    identity = json.loads(_run_agentctl(["--contract", "1", "identity"], env).stdout)["result"]
+
+    assert identity["mode"] == "online"
+    assert identity["repository"] == "example-owner/example-repo"
+
+
+def test_harness_setup_rejects_a_non_boolean_started(tmp_path: Path) -> None:
+    env = dict(os.environ)
+    env["STUB_HARNESS_STATE"] = str(tmp_path / "state.json")
+    request = {"verb": "setup", "params": {"repository": "acme/widgets", "started": "no"}}
+
+    completed = _run_harness(["setup", json.dumps(request)], env)
+
+    assert completed.returncode == 2
+    doc = json.loads(completed.stdout)
+    assert documents.validate_harness_reply(doc) == []
+    assert doc["harness"] == "1.3"
+    assert doc["error"]["code"] == "usage"
+
+
+def _recording_docker(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A fake ``docker`` that records argv and runs ``python3 -`` scripts on a local volume.
+
+    ``exec``/``run`` scripts see ``/data`` replaced by a temporary directory,
+    and ``exec`` runs with the container's ``CONTRACT_REPOSITORY``.
+    """
+    volume = tmp_path / "fake-volume"
+    volume.mkdir()
+    log = tmp_path / "docker-log.jsonl"
+    fake_docker = tmp_path / "docker"
+    fake_docker.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "args = sys.argv[1:]\n"
+        f"open({str(log)!r}, 'a').write(json.dumps(args) + '\\n')\n"
+        "if args[:1] == ['inspect']:\n"
+        "    print('sha256:stub-image')\n"
+        "    sys.exit(0)\n"
+        "if args and args[-1] == '-' and args[0] in ('exec', 'run'):\n"
+        f"    script = sys.stdin.read().replace('/data', {str(volume)!r})\n"
+        "    if args[0] == 'exec':\n"
+        "        os.environ['CONTRACT_REPOSITORY'] = 'acme/widgets'\n"
+        "    exec(compile(script, '<engine>', 'exec'), {})\n"
+        "    sys.exit(0)\n"
+        "if args[:1] in (['create'], ['run']):\n"
+        "    print('container-id')\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+    return fake_docker, volume, log
+
+
+def test_harness_setup_started_false_creates_without_starting(tmp_path: Path) -> None:
+    fake_docker, volume, log = _recording_docker(tmp_path)
+    env = dict(os.environ)
+    env["DOCKER"] = str(fake_docker)
+    env["STUB_HARNESS_STATE"] = str(tmp_path / "state.json")
+    request = {
+        "verb": "setup",
+        "params": {"repository": "acme/widgets", "capabilities": ["queue"], "started": False},
+    }
+
+    completed = _run_harness(["setup", json.dumps(request)], env)
+
+    assert completed.returncode == 0, completed.stdout
+    doc = json.loads(completed.stdout)
+    assert documents.validate_harness_reply(doc) == []
+    assert doc["result"]["repository"] == "acme/widgets"
+    assert doc["result"]["capabilities"] == ["queue"]
+    calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    verbs = [call[0] for call in calls]
+    assert "create" in verbs
+    assert ["run", "-d"] not in [call[:2] for call in calls]
+    assert "exec" not in verbs
+    assert "start" not in verbs
+    config = json.loads((volume / "agent-operator-contract.config.json").read_text("utf-8"))
+    assert config == {"capabilities": ["queue"]}
+    assert not (volume / "agent-operator-contract.json").exists()
+
+    started = _run_harness(
+        ["start-container", json.dumps({"verb": "start-container", "params": {}})], env
+    )
+
+    assert started.returncode == 0, started.stdout
+    config = json.loads((volume / "agent-operator-contract.config.json").read_text("utf-8"))
+    assert config == {"capabilities": ["queue"], "repository": "acme/widgets"}
