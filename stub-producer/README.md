@@ -22,7 +22,7 @@ them. It is built as a Docker image in CI and never published.
   `status` never waits on it and instead serves the last prepared snapshot
   while the lock is held. Snapshots are bounded to 256 KiB with oldest-first
   truncation (events, then figures, then commands).
-  It speaks the library's contract version (`shared.CONTRACT_VERSION`, 1.3)
+  It speaks the library's contract version (`shared.CONTRACT_VERSION`, 1.4)
   in replies, `identity` and export manifests. It has no telemetry, so its
   budget figures are `unavailable`, with one `main` cell in
   `budget.by_origin` and the 1.1 figures `context_threshold`,
@@ -42,7 +42,9 @@ them. It is built as a Docker image in CI and never published.
   1.2, `set-tracker` in all three states: `unavailable` makes `queue list`
   answer `unavailable` with the given reason, `partial` makes it see the
   first half of the eligible issues (rounded up) and answer `complete: false`, and `ok`
-  restores whole reads. State mutations run
+  restores whole reads. Since harness protocol 1.3, `setup` with
+  `started: false` creates an Unstarted Instance: `docker create` instead of
+  `docker run`, so the container never starts. State mutations run
   inside the container over `docker exec`, so the stub engine honors holds,
   crashes, Halts, deferred publication and Retained Attempts across
   restarts.
@@ -67,7 +69,13 @@ for every optional operation.
 `setup` writes the instance configuration (Target Repository and Operator
 Capabilities) to `agent-operator-contract.config.json` on the volume: an
 Offline Read runs the image with `docker run` and no environment, so the stub
-reads its configuration from the volume, as a real engine would. A Probe
+reads its configuration from the volume, as a real engine would. With
+`started: false`, a throwaway container of the image writes only the
+capabilities, which stand for what a real engine's image declares; the stub
+engine records its Target Repository on the first `start-container` (every
+start fills it in when it is missing). Until then an Offline Read answers
+`identity` with `repository: null` and the empty answers of spec section
+12.1; the stub never falls back to a default repository offline. A Probe
 (`--probe`) carries the container's environment instead, and the stub
 requires it: without `CONTRACT_REPOSITORY`, which stands for a real engine's
 tracker credentials, the Probe answers `unavailable` with

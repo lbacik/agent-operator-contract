@@ -1,0 +1,12 @@
+{
+  "verb": "setup",
+  "params": {
+    "repository": "acme/widgets",
+    "capabilities": [
+      "next-issue",
+      "queue",
+      "stop-after"
+    ],
+    "started": false
+  }
+}

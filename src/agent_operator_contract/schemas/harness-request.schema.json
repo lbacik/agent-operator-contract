@@ -57,6 +57,10 @@
                 "description": "Opaque engine knobs for the fresh instance; only native.* keys are allowed.",
                 "patternProperties": {"^native\\.": {}},
                 "additionalProperties": false
+              },
+              "started": {
+                "type": "boolean",
+                "description": "Since harness 1.3; default true. false creates the container and its fresh state volume without ever starting the engine: an Unstarted Instance."
               }
             },
             "additionalProperties": false

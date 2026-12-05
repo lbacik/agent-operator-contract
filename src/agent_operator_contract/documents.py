@@ -305,7 +305,7 @@ CONTRACT_EVENTS: tuple[str, ...] = (
 )
 """Every Contract Event name of spec section 10 (``native.`` names excluded)."""
 
-HARNESS_VERSION = "1.2"
+HARNESS_VERSION = "1.3"
 """The harness protocol version the suite speaks (spec section 15.1)."""
 
 HARNESS_VERBS: tuple[str, ...] = (
@@ -362,8 +362,13 @@ HARNESS_UNSUPPORTED_WHAT: tuple[str, ...] = (
     "native-outcome",
     "capability",
     "tracker-state",
+    "parameter",
 )
-"""Values of ``error.details.what`` on a harness ``unsupported`` reply."""
+"""Values of ``error.details.what`` on a harness ``unsupported`` reply.
+
+``parameter`` (since harness 1.3) names an optional request parameter the
+harness cannot honour, such as ``setup``'s ``started``.
+"""
 
 _PACKAGE = "agent_operator_contract"
 
@@ -556,9 +561,9 @@ def validate_identity(doc: object) -> list[str]:
         errors.append("identity.agent_version must be a non-empty string")
     if "contract" in doc:
         errors.extend(_validate_contract_version(doc["contract"]))
-    if "repository" in doc and not _matches(REPOSITORY_PATTERN, doc["repository"]):
-        errors.append("identity.repository must be written owner/name")
     mode = doc.get("mode")
+    if "repository" in doc:
+        errors.extend(_validate_identity_repository(mode, doc["repository"]))
     if "mode" in doc and mode not in ("online", "offline"):
         errors.append("identity.mode must be 'online' or 'offline'")
     if "process_started_at" in doc:
@@ -570,6 +575,21 @@ def validate_identity(doc: object) -> list[str]:
         ):
             errors.append("identity.capabilities must be an array of non-empty strings")
     return errors
+
+
+def _validate_identity_repository(mode: object, value: object) -> list[str]:
+    """``repository`` is owner/name; since 1.4 it may be null offline only (7.1, 12.1).
+
+    ``null`` stands for an Unstarted Instance, whose state volume records no
+    Target Repository. Online the producer always knows it.
+    """
+    if value is None:
+        if mode == "offline":
+            return []
+        return ["identity.repository may be null only offline (an Unstarted Instance)"]
+    if not _matches(REPOSITORY_PATTERN, value):
+        return ["identity.repository must be written owner/name"]
+    return []
 
 
 def _validate_contract_version(value: object) -> list[str]:
@@ -1681,7 +1701,11 @@ def _validate_harness_params(verb: str, params: dict[str, Any]) -> list[str]:
 
 
 def _validate_setup_params(params: dict[str, Any]) -> list[str]:
-    errors = _unexpected_harness_params("setup", params, {"repository", "capabilities", "config"})
+    errors = _unexpected_harness_params(
+        "setup", params, {"repository", "capabilities", "config", "started"}
+    )
+    if "started" in params and type(params["started"]) is not bool:
+        errors.append("harness 'setup' started must be a boolean")
     if "repository" not in params:
         errors.append("harness 'setup' is missing required parameter: 'repository'")
     elif not _matches(REPOSITORY_PATTERN, params["repository"]):

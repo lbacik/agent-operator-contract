@@ -1,5 +1,5 @@
 {
-  "harness": "1.2",
+  "harness": "1.3",
   "verb": "fail-finalization",
   "ok": true,
   "result": {

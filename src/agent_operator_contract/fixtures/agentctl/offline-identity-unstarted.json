@@ -1,0 +1,11 @@
+{
+  "argv": [
+    "--contract",
+    "1",
+    "--offline",
+    "identity"
+  ],
+  "exit_code": 0,
+  "stdout": "{\"contract\":\"1.4\",\"ok\":true,\"result\":{\"agent_version\":\"0.9.0\",\"backend\":\"coding-agent\",\"capabilities\":[\"next-issue\",\"queue\",\"stop-after\"],\"contract\":{\"major\":1,\"minor\":4},\"mode\":\"offline\",\"process_started_at\":null,\"repository\":null}}\n",
+  "stderr": ""
+}

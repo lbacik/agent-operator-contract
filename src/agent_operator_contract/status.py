@@ -178,7 +178,8 @@ class Identity:
     agent_version: str
     contract_major: int
     contract_minor: int
-    repository: str
+    repository: str | None
+    """owner/name; ``None`` only offline, for an Unstarted Instance (since 1.4)."""
     mode: str
     process_started_at: str | None
     capabilities: tuple[str, ...]
@@ -723,14 +724,18 @@ def _parse_identity(doc: object, prefix: str, strict: bool) -> Identity:
     if type(minor) is not int or minor < 0:
         raise _fail(prefix, "contract.minor must be an integer >= 0")
     repository = _required(data, "repository", prefix)
-    if (
+    mode = _parse_enum(
+        _required(data, "mode", prefix), ("online", "offline"), prefix, "mode", strict
+    )
+    if repository is None:
+        # Since 1.4: an Unstarted Instance read offline names no Target Repository.
+        if mode != "offline":
+            raise _fail(prefix, "repository may be null only offline (an Unstarted Instance)")
+    elif (
         not isinstance(repository, str)
         or re.search(documents.REPOSITORY_PATTERN, repository) is None
     ):
         raise _fail(prefix, "repository must be written owner/name")
-    mode = _parse_enum(
-        _required(data, "mode", prefix), ("online", "offline"), prefix, "mode", strict
-    )
     started_at = data.get("process_started_at", None if not strict else "missing")
     if strict and "process_started_at" not in data:
         raise _fail(prefix, "is missing required property: 'process_started_at'")

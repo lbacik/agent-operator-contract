@@ -4,7 +4,7 @@ The versioned operator contract between coding-agent engines (simple-coding-agen
 
 This repository owns the normative specification, its JSON Schemas, fixtures and conformance suites, a stateless shared library and the host-side `agentfleet` client. It depends on none of the engines or consumers. See [ADR 0001](docs/adr/0001-the-contract-lives-in-a-neutral-repository-and-is-negotiated-at-runtime.md).
 
-- [Specification, major version 1](docs/spec.md) (final for `v1.0.0`, minor 1.1 since `v1.1.0`, minor 1.2 since `v1.2.0`, correction in `v1.2.2`, minor 1.3 since `v1.3.0`)
+- [Specification, major version 1](docs/spec.md) (final for `v1.0.0`, minor 1.1 since `v1.1.0`, minor 1.2 since `v1.2.0`, correction in `v1.2.2`, minor 1.3 since `v1.3.0`, minor 1.4 since `v1.4.0`)
 - [JSON Schemas](src/agent_operator_contract/schemas/): normative for document shape; the spec is normative for semantics
 - [Consumer fixtures and their classification index](src/agent_operator_contract/fixtures/agentctl/)
 - [Conformance Harness examples](src/agent_operator_contract/fixtures/harness/) and [negative examples](src/agent_operator_contract/fixtures/negative/)
@@ -22,13 +22,13 @@ One version line: the tag `vX.Y.Z` is the contract version and `X` is the contra
 The package is standard library only (`dependencies = []`), so pinning it costs nothing at runtime. Python 3.11 or newer.
 
 ```text
-uv add "agent-operator-contract @ git+https://github.com/lbacik/agent-operator-contract@v1.3.0"
+uv add "agent-operator-contract @ git+https://github.com/lbacik/agent-operator-contract@v1.4.0"
 ```
 
 or, with pip:
 
 ```text
-pip install "agent-operator-contract @ git+https://github.com/lbacik/agent-operator-contract@v1.3.0"
+pip install "agent-operator-contract @ git+https://github.com/lbacik/agent-operator-contract@v1.4.0"
 ```
 
 Schemas, fixtures and the error table ship as package data, so everything below works from the installed package.
@@ -56,10 +56,10 @@ else:
 
 ## Install `agentfleet`
 
-`agentfleet` is the host-side client: `ls`, `identity`, `status`, every mutation, `command` and `attempts list|show|export`, online or as an Offline Read of a stopped instance, and `queue` (the Queue Count and queued items of an instance that advertises the `queue` capability; a stopped instance's `identity` is read offline and its `queue list` through a Probe, `docker run` with the container's networks, environment and command arguments, which needs Docker Engine 25 or later).
+`agentfleet` is the host-side client: `ls`, `identity`, `status`, every mutation, `command` and `attempts list|show|export`, online or as an Offline Read of a stopped instance, and `queue` (the Queue Count and queued items of an instance that advertises the `queue` capability; a stopped instance's `identity` is read offline and its `queue list` through a Probe, `docker run` with the container's networks, environment and command arguments, which needs Docker Engine 25 or later). An Unstarted Instance, one whose engine has never run on its volume, names no Target Repository offline: `identity` and `status` print `repository: unknown (unstarted)`, and `--json` keeps the producer's `null` (spec §12.1, since 1.4).
 
 ```text
-uv tool install "agent-operator-contract @ git+https://github.com/lbacik/agent-operator-contract@v1.3.0"
+uv tool install "agent-operator-contract @ git+https://github.com/lbacik/agent-operator-contract@v1.4.0"
 agentfleet --version
 agentfleet ls
 agentfleet status web-1
@@ -117,7 +117,7 @@ differ from the producer's.
 An engine supplies a Conformance Harness (spec §15.1) and runs the suite from the pinned tag against its own image:
 
 ```yaml
-- run: uv add --dev "agent-operator-contract @ git+https://github.com/lbacik/agent-operator-contract@v1.3.0"
+- run: uv add --dev "agent-operator-contract @ git+https://github.com/lbacik/agent-operator-contract@v1.4.0"
 - run: |
     uv run python -m agent_operator_contract.producer_suite \
       --harness ./conformance/harness \
@@ -125,7 +125,7 @@ An engine supplies a Conformance Harness (spec §15.1) and runs the suite from t
       --require-all
 ```
 
-`--capabilities` names the Operator Capabilities the engine advertises; scenarios for the others do not run, and `unsupported-capability` checks they answer `unsupported`. `--require-all` fails the run when a scenario does not run. While an engine is still adopting, `--expect-fail <scenario-id>` (repeatable) tolerates a known failure and fails the run once that scenario passes. Output is one line per scenario plus a non-zero exit on failure.
+`--capabilities` names the Operator Capabilities the engine advertises; scenarios for the others do not run, and `unsupported-capability` checks they answer `unsupported`. `--require-all` fails the run when a scenario does not run. The Unstarted Instance scenarios (`unstarted-*`) run last, on a second instance the harness creates with `setup` `started: false` (harness protocol 1.3); a harness that answers `unsupported` to it makes them not run. While an engine is still adopting, `--expect-fail <scenario-id>` (repeatable) tolerates a known failure and fails the run once that scenario passes. Output is one line per scenario plus a non-zero exit on failure.
 
 ### Consumer suite (consumers)
 

@@ -190,6 +190,48 @@ def test_validate_identity_rejects_bad_repository(repository: object) -> None:
     assert documents.validate_identity(doc) != []
 
 
+def test_validate_identity_accepts_null_repository_offline() -> None:
+    doc = _identity()
+    doc["mode"] = "offline"
+    doc["process_started_at"] = None
+    doc["repository"] = None
+
+    assert documents.validate_identity(doc) == []
+
+
+def test_validate_identity_rejects_null_repository_online() -> None:
+    doc = _identity()
+    doc["repository"] = None
+
+    assert documents.validate_identity(doc) == [
+        "identity.repository may be null only offline (an Unstarted Instance)"
+    ]
+
+
+@pytest.mark.parametrize("repository", ["", "acme", 0])
+def test_validate_identity_rejects_bad_repository_offline(repository: object) -> None:
+    doc = _identity()
+    doc["mode"] = "offline"
+    doc["process_started_at"] = None
+    doc["repository"] = repository
+
+    assert documents.validate_identity(doc) == ["identity.repository must be written owner/name"]
+
+
+def test_validate_status_rejects_null_repository_online() -> None:
+    snapshot = json.loads(documents.load_fixture("status-idle")["stdout"])["result"]
+    snapshot["identity"]["repository"] = None
+
+    assert documents.validate_status(snapshot) != []
+
+
+def test_validate_status_accepts_the_unstarted_snapshot() -> None:
+    snapshot = json.loads(documents.load_fixture("offline-status-unstarted")["stdout"])["result"]
+
+    assert snapshot["identity"]["repository"] is None
+    assert documents.validate_status(snapshot) == []
+
+
 def test_validate_identity_rejects_bad_contract() -> None:
     for contract in ({"major": 1}, {"major": True, "minor": 0}, {"major": 0, "minor": 0}):
         doc = _identity()

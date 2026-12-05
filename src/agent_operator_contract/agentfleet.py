@@ -227,6 +227,21 @@ def _run_ls(
     return 0
 
 
+UNSTARTED_REPOSITORY_TEXT = "unknown (unstarted)"
+"""How human output shows ``repository: null`` (spec section 12.1, since 1.4).
+
+An Unstarted Instance read offline names no Target Repository. ``--json``
+keeps the producer's ``null``.
+"""
+
+
+def _repository_text(identity: dict[str, Any]) -> str:
+    repository = identity.get("repository", "")
+    if repository is None:
+        return UNSTARTED_REPOSITORY_TEXT
+    return str(repository)
+
+
 def _human_identity(identity: object) -> str:
     if not isinstance(identity, dict):
         return "identity: <unreadable>\n"
@@ -244,7 +259,7 @@ def _human_identity(identity: object) -> str:
         f"backend: {identity.get('backend', '')}",
         f"agent_version: {identity.get('agent_version', '')}",
         f"contract: {contract_text}",
-        f"repository: {identity.get('repository', '')}",
+        f"repository: {_repository_text(identity)}",
         f"mode: {identity.get('mode', '')}",
         f"process_started_at: {identity.get('process_started_at', '')}",
         f"capabilities: {capabilities_text}",
@@ -411,7 +426,7 @@ def _human_status(snapshot: object) -> str:
     lines.append(f"generated_at: {snapshot.get('generated_at', '')}")
     identity = snapshot.get("identity")
     if isinstance(identity, dict):
-        lines.append(f"repository: {identity.get('repository', '')}")
+        lines.append(f"repository: {_repository_text(identity)}")
         lines.append(f"mode: {identity.get('mode', '')}")
     instance = snapshot.get("instance")
     if isinstance(instance, dict):

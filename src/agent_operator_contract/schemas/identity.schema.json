@@ -31,9 +31,9 @@
       }
     },
     "repository": {
-      "type": "string",
+      "type": ["string", "null"],
       "pattern": "^[^/\\s]+/[^/\\s]+$",
-      "description": "The Target Repository, written owner/name."
+      "description": "The Target Repository, written owner/name. Since 1.4, null only offline, for an Unstarted Instance whose state volume records no Target Repository (spec sections 7.1 and 12.1)."
     },
     "mode": {
       "type": "string",
@@ -57,7 +57,12 @@
     },
     {
       "if": {"required": ["mode"], "properties": {"mode": {"const": "online"}}},
-      "then": {"properties": {"process_started_at": {"type": "string"}}}
+      "then": {
+        "properties": {
+          "process_started_at": {"type": "string"},
+          "repository": {"type": "string"}
+        }
+      }
     }
   ]
 }

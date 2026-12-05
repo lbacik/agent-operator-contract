@@ -228,6 +228,25 @@ class _FakeProducer:
         self.grown: dict[str, bytes] = {}
         self.tracker: dict[str, Any] = {"state": "ok"}
         self.queue_flaws: set[str] = set()
+        self.unstarted = False
+        self.unstarted_flaws: set[str] = set()
+
+    def become_unstarted(self) -> None:
+        """Model ``setup`` with ``started: false``: an Unstarted Instance whose engine never ran.
+
+        Everything recorded so far is dropped and the container is not
+        running. ``unstarted_flaws`` models broken producers:
+        ``names_repository`` derives the repository offline anyway,
+        ``old_minor`` answers ``null`` under contract 1.3 and
+        ``closed_intake`` reports Intake closed.
+        """
+        flaws = (self.queue_flaws, self.unstarted_flaws)
+        self.__dict__.update(_FakeProducer(self._ctx).__dict__)
+        self.queue_flaws, self.unstarted_flaws = flaws
+        self.unstarted = True
+        self.alive = False
+        if "closed_intake" in self.unstarted_flaws:
+            self.intake = "closed"
 
     def _record(
         self,
@@ -891,6 +910,11 @@ class _FakeProducer:
         identity: dict[str, Any] = dict(IDENTITY)
         identity["mode"] = "offline"
         identity["process_started_at"] = None
+        identity["capabilities"] = sorted(self._ctx.capabilities)
+        if self.unstarted and "names_repository" not in self.unstarted_flaws:
+            identity["repository"] = None
+            minor = 3 if "old_minor" in self.unstarted_flaws else 4
+            identity["contract"] = {"major": 1, "minor": minor}
         return identity
 
     def _offline_status_doc(self) -> dict[str, Any]:
@@ -943,6 +967,8 @@ class _FakeProducer:
             return producer_suite.DockerResult(0, _ok(self._offline_status_doc()), "")
         if len(argv) >= 4 and argv[:3] == ["--contract", "1", "--offline"]:
             tail = argv[3:]
+            if tail[:2] == ["attempts", "export"] and self._find_attempt(tail[2]) is None:
+                return producer_suite.DockerResult(5, _fail("not_found"), "")
             is_mutation = tail[:1] in (
                 ["stop"],
                 ["resume"],
@@ -998,9 +1024,13 @@ def fakes(monkeypatch: pytest.MonkeyPatch) -> _FakeProducer:
             return producer_suite.HarnessResult(
                 "unsupported", None, f"crash-point:{params.get('point')}"
             )
+        if verb == "setup" and params.get("started") is False:
+            producer.become_unstarted()
+            return _fake_harness(cmd, verb, params, timeout)
         if verb == "start-container":
             producer.alive = True
             producer.startup = True
+            producer.unstarted = False
             return producer_suite.HarnessResult("ok", {"running": True}, "")
         if verb == "release":
             released = producer.startup
@@ -1081,14 +1111,27 @@ def test_scenario_ids_are_stable() -> None:
         "probe-unsupported",
         "probe-writes-nothing",
         "probe-while-running",
+        "unstarted-offline-reads",
+        "unstarted-probe-queue-list",
+        "unstarted-start-identity",
     ]
+
+
+def test_unstarted_scenarios_are_the_last_scenario_ids() -> None:
+    ids = producer_suite.scenario_ids()
+
+    assert tuple(ids[-3:]) == producer_suite.UNSTARTED_SCENARIO_IDS
 
 
 def test_run_all_passes_with_hold_lock_not_run(fakes: _FakeProducer) -> None:
     outcomes = producer_suite.run_all(CTX, ["fake-harness"])
     by_id = {outcome.scenario_id: outcome for outcome in outcomes}
 
-    assert [outcome.scenario_id for outcome in outcomes] == producer_suite.scenario_ids()
+    assert [outcome.scenario_id for outcome in outcomes] == [
+        scenario_id
+        for scenario_id in producer_suite.scenario_ids()
+        if scenario_id not in producer_suite.UNSTARTED_SCENARIO_IDS
+    ]
     for outcome in outcomes:
         assert outcome.status in ("passed", "not_run"), (outcome.scenario_id, outcome.detail)
     assert by_id["identity"].status == "passed"
@@ -1133,6 +1176,8 @@ def test_run_all_passes_with_hold_lock_not_run(fakes: _FakeProducer) -> None:
     assert by_id["offline-reads"].status == "not_run"
     assert by_id["offline-while-running"].status == "not_run"
     for scenario_id in producer_suite.OPERATION_COVERAGE["queue list [--limit N]"]:
+        if scenario_id in producer_suite.UNSTARTED_SCENARIO_IDS:
+            continue
         assert by_id[scenario_id].status == "not_run", scenario_id
         assert "capability 'queue' is not advertised" in by_id[scenario_id].detail
 
@@ -1461,9 +1506,13 @@ def _support_claims(monkeypatch: pytest.MonkeyPatch, producer: _FakeProducer) ->
         if verb == "stop-container":
             producer.alive = False
             return producer_suite.HarnessResult("ok", {"running": False}, "")
+        if verb == "setup" and params.get("started") is False:
+            producer.become_unstarted()
+            return _fake_harness(cmd, verb, params, timeout)
         if verb == "start-container":
             producer.alive = True
             producer.startup = True
+            producer.unstarted = False
             return producer_suite.HarnessResult("ok", {"running": True}, "")
         if verb == "fail-finalization":
             producer.fail_finalization = True
@@ -3025,7 +3074,7 @@ QUEUE_CTX = dataclasses.replace(CTX, capabilities=["next-issue", "queue", "stop-
 QUEUE_SCENARIOS = tuple(
     scenario_id
     for scenario_id in producer_suite.OPERATION_COVERAGE["queue list [--limit N]"]
-    if not scenario_id.startswith("probe-")
+    if not scenario_id.startswith(("probe-", "unstarted-"))
 )
 """The online ``queue list`` scenarios; the Probe scenarios have their own tests."""
 
@@ -3550,3 +3599,204 @@ def test_volume_digest_raises_when_docker_cp_fails(monkeypatch: pytest.MonkeyPat
 
     with pytest.raises(OSError, match="nope"):
         producer_suite._volume_digest(QUEUE_CTX)
+
+
+def _recording_harness(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict[str, Any]]]:
+    """Wrap the patched harness seam so a test sees every verb and its params."""
+    calls: list[tuple[str, dict[str, Any]]] = []
+    inner = producer_suite._call_harness
+
+    def harness(
+        cmd: Any, verb: str, params: dict[str, Any], timeout: float
+    ) -> producer_suite.HarnessResult:
+        calls.append((verb, dict(params)))
+        return inner(cmd, verb, params, timeout)
+
+    monkeypatch.setattr(producer_suite, "_call_harness", harness)
+    return calls
+
+
+def test_main_runs_the_unstarted_scenarios_on_a_second_instance(
+    fakes: _FakeProducer, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _recording_harness(monkeypatch)
+
+    assert producer_suite.main(["--harness", "fake-harness"]) == 0
+
+    out = capsys.readouterr().out
+    assert "PASS unstarted-offline-reads" in out
+    assert "NOT RUN unstarted-probe-queue-list" in out
+    assert "PASS unstarted-start-identity" in out
+    setups = [(index, params) for index, (verb, params) in enumerate(calls) if verb == "setup"]
+    teardowns = [index for index, (verb, _) in enumerate(calls) if verb == "teardown"]
+    assert [params.get("started") for _, params in setups] == [None, False]
+    assert len(teardowns) == 2
+    assert teardowns[0] < setups[1][0] < teardowns[1] == len(calls) - 1
+    assert calls[teardowns[1] - 1][0] == "start-container"
+
+
+def test_unstarted_scenarios_do_not_run_when_the_harness_cannot_create_one(
+    fakes: _FakeProducer, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    inner = producer_suite._call_harness
+
+    def refuses_unstarted(
+        cmd: Any, verb: str, params: dict[str, Any], timeout: float
+    ) -> producer_suite.HarnessResult:
+        if verb == "setup" and params.get("started") is False:
+            return producer_suite.HarnessResult("unsupported", None, "parameter:started")
+        return inner(cmd, verb, params, timeout)
+
+    monkeypatch.setattr(producer_suite, "_call_harness", refuses_unstarted)
+
+    assert producer_suite.main(["--harness", "fake-harness"]) == 0
+
+    out = capsys.readouterr().out
+    for scenario_id in producer_suite.UNSTARTED_SCENARIO_IDS:
+        assert f"NOT RUN {scenario_id}:" in out
+        assert f"FAIL {scenario_id}" not in out
+    assert "parameter:started" in out
+
+
+def test_unstarted_scenarios_fail_when_setup_started_false_breaks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(
+        cmd: Any, verb: str, params: dict[str, Any], timeout: float
+    ) -> producer_suite.HarnessResult:
+        return producer_suite.HarnessResult("error", None, "harness answered failed: no volume")
+
+    monkeypatch.setattr(producer_suite, "_call_harness", broken)
+
+    outcomes, teardown = producer_suite.run_unstarted(
+        ["fake-harness"], repository=CTX.repository, capabilities=CTX.capabilities
+    )
+
+    assert teardown is None
+    assert [outcome.status for outcome in outcomes] == ["failed"] * 3
+    assert all("started: false" in outcome.detail for outcome in outcomes)
+
+
+def test_main_fails_when_the_unstarted_instance_cannot_be_torn_down(
+    fakes: _FakeProducer, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    inner = producer_suite._call_harness
+    teardowns = 0
+
+    def second_teardown_fails(
+        cmd: Any, verb: str, params: dict[str, Any], timeout: float
+    ) -> producer_suite.HarnessResult:
+        nonlocal teardowns
+        if verb == "teardown":
+            teardowns += 1
+            if teardowns == 2:
+                return producer_suite.HarnessResult("error", None, "docker rm failed")
+        return inner(cmd, verb, params, timeout)
+
+    monkeypatch.setattr(producer_suite, "_call_harness", second_teardown_fails)
+
+    assert producer_suite.main(["--harness", "fake-harness"]) == 1
+    assert "FAIL teardown: docker rm failed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("flaw", "expected"),
+    [
+        ("names_repository", "repository must be null"),
+        ("old_minor", "needs minor 4"),
+        ("closed_intake", "intake.state 'closed' != 'open'"),
+    ],
+)
+def test_unstarted_offline_reads_fail_on_a_broken_producer(
+    fakes: _FakeProducer, flaw: str, expected: str
+) -> None:
+    fakes.unstarted_flaws = {flaw}
+    fakes.become_unstarted()
+
+    outcome = producer_suite.scenario_unstarted_offline_reads(CTX)
+
+    assert outcome.status == "failed"
+    assert expected in outcome.detail
+
+
+def test_unstarted_offline_reads_fail_when_a_command_is_recorded(fakes: _FakeProducer) -> None:
+    fakes.become_unstarted()
+    fakes._mutate("stop", "req-unstarted-1", CTX.repository)
+
+    outcome = producer_suite.scenario_unstarted_offline_reads(CTX)
+
+    assert outcome.status == "failed"
+    assert "recent_commands" in outcome.detail
+
+
+def test_unstarted_offline_reads_accept_fewer_capabilities_but_not_more(
+    fakes: _FakeProducer,
+) -> None:
+    fakes.become_unstarted()
+    fewer = dataclasses.replace(CTX, capabilities=[*CTX.capabilities, "queue"])
+    more = dataclasses.replace(CTX, capabilities=["stop-after"])
+
+    assert producer_suite.scenario_unstarted_offline_reads(fewer).status == "passed"
+    outcome = producer_suite.scenario_unstarted_offline_reads(more)
+    assert outcome.status == "failed"
+    assert "advertises ['next-issue']" in outcome.detail
+
+
+def _unstarted_probe_producer(
+    monkeypatch: pytest.MonkeyPatch, *flaws: str
+) -> tuple[_FakeProducer, _FakeContainer]:
+    producer, container = _probe_producer(monkeypatch, *flaws)
+    producer.become_unstarted()
+
+    def run_offline(
+        ctx: producer_suite.SuiteContext, agentctl_argv: list[str], timeout: float | None = None
+    ) -> producer_suite.DockerResult:
+        return producer.handle_offline(agentctl_argv)
+
+    monkeypatch.setattr(producer_suite, "_docker_run", run_offline)
+    return producer, container
+
+
+def test_unstarted_probe_answers_a_queue_list_and_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, container = _unstarted_probe_producer(monkeypatch)
+
+    outcome = producer_suite.scenario_unstarted_probe_queue_list(QUEUE_CTX)
+
+    assert outcome.status == "passed", outcome.detail
+    assert [probe[3:5] for probe in container.probes] == [["queue", "list"]]
+
+
+def test_unstarted_probe_fails_when_the_probe_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    _unstarted_probe_producer(monkeypatch, "probe_writes")
+
+    outcome = producer_suite.scenario_unstarted_probe_queue_list(QUEUE_CTX)
+
+    assert outcome.status == "failed"
+    assert "changed the state volume" in outcome.detail
+
+
+def test_unstarted_probe_does_not_run_when_offline_identity_omits_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    producer, container = _unstarted_probe_producer(monkeypatch)
+    producer._ctx = CTX
+
+    outcome = producer_suite.scenario_unstarted_probe_queue_list(QUEUE_CTX)
+
+    assert outcome.status == "not_run"
+    assert "does not advertise 'queue'" in outcome.detail
+    assert container.probes == []
+
+
+def test_unstarted_start_identity_fails_when_the_repository_stays_unknown(
+    fakes: _FakeProducer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fakes.become_unstarted()
+    other = dataclasses.replace(CTX, repository="example-owner/other-repo")
+
+    outcome = producer_suite.scenario_unstarted_start_identity(other, ["fake-harness"])
+
+    assert outcome.status == "failed"
+    assert "repository" in outcome.detail

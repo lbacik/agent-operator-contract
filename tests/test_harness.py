@@ -58,8 +58,8 @@ def test_harness_error_codes_match_the_spec_table() -> None:
     assert documents.HARNESS_EXIT_CODES == {"usage": 2, "unsupported": 3, "failed": 1}
 
 
-def test_harness_version_is_1_2() -> None:
-    assert documents.HARNESS_VERSION == "1.2"
+def test_harness_version_is_1_3() -> None:
+    assert documents.HARNESS_VERSION == "1.3"
 
 
 def _request(verb: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -284,3 +284,18 @@ def test_unsupported_tracker_state_names_the_state() -> None:
     reply = _error_reply("set-tracker", "unsupported", details)
 
     assert documents.validate_harness_reply(reply) == []
+
+
+def test_setup_accepts_an_optional_boolean_started() -> None:
+    for started in (True, False):
+        doc = _request("setup", {"repository": "acme/widgets", "started": started})
+        assert documents.validate_harness_request(doc) == [], started
+    for wrong in ("false", 0, None):
+        doc = _request("setup", {"repository": "acme/widgets", "started": wrong})
+        assert documents.validate_harness_request(doc) != [], wrong
+
+
+def test_unsupported_parameter_names_the_parameter() -> None:
+    details = {"what": "parameter", "name": "started"}
+    assert documents.validate_harness_reply(_error_reply("setup", "unsupported", details)) == []
+    assert "parameter" in documents.HARNESS_UNSUPPORTED_WHAT

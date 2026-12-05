@@ -20,7 +20,7 @@ import time
 import uuid
 from typing import Any
 
-HARNESS_VERSION = "1.2"
+HARNESS_VERSION = "1.3"
 
 KNOWN_VERBS = (
     "setup",
@@ -212,12 +212,11 @@ def _exec_mutation(
         return None, f"engine mutation returned non-JSON: {completed.stdout!r}"
 
 
-def _write_volume_config(container: str, config: str) -> str | None:
-    """Store the instance configuration on the volume for Offline Reads.
+def _write_config_with(docker_args: list[str], config: str) -> str | None:
+    """Write ``config`` atomically to the volume's config file with ``python3 -``.
 
-    ``docker run`` for an Offline Read carries no environment, so the stub
-    ``agentctl`` reads repository and capabilities from this file instead.
-    Returns a problem description, or None on success.
+    ``docker_args`` is the Docker invocation that runs ``python3 -`` with the
+    volume at ``/data``. Returns a problem description, or None on success.
     """
     script = (
         "import os\n"
@@ -227,15 +226,51 @@ def _write_volume_config(container: str, config: str) -> str | None:
         "os.replace(tmp,path)\n"
     )
     try:
-        completed = _run_docker(
-            ["exec", "-i", "--user", "agent", container, "python3", "-"],
-            stdin_text=script,
-        )
+        completed = _run_docker(docker_args, stdin_text=script)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"docker is unavailable: {exc}"
     if completed.returncode != 0:
         return f"writing the instance configuration failed: {completed.stderr.strip()}"
     return None
+
+
+def _write_volume_config(container: str, config: str) -> str | None:
+    """Store the instance configuration on the volume for Offline Reads.
+
+    ``docker run`` for an Offline Read carries no environment, so the stub
+    ``agentctl`` reads repository and capabilities from this file instead.
+    Returns a problem description, or None on success.
+    """
+    return _write_config_with(
+        ["exec", "-i", "--user", "agent", container, "python3", "-"], config
+    )
+
+
+def _write_unstarted_volume_config(volume: str, config: str) -> str | None:
+    """Store the configuration of an Unstarted Instance without starting its container.
+
+    A throwaway container of the same image, never the instance's own, writes
+    the file to the fresh state volume as the exec user. Returns a problem
+    description, or None on success.
+    """
+    return _write_config_with(
+        [
+            "run",
+            "--rm",
+            "-i",
+            "--network",
+            "none",
+            "--user",
+            "agent",
+            "--volume",
+            f"{volume}:/data",
+            "--entrypoint",
+            "python3",
+            _image(),
+            "-",
+        ],
+        config,
+    )
 
 
 def _archive_snapshot_snippet(aid_expr: str, target: str, indent: str = "") -> str:
@@ -288,8 +323,11 @@ def _archive_snapshot_snippet(aid_expr: str, target: str, indent: str = "") -> s
 
 def _do_setup(verb: str, params: dict[str, Any]) -> tuple[str, int]:
     for key in params:
-        if key not in ("repository", "capabilities", "config"):
+        if key not in ("repository", "capabilities", "config", "started"):
             return _error(verb, "usage", f"harness 'setup' has an unexpected parameter: {key!r}")
+    started = params.get("started", True)
+    if type(started) is not bool:
+        return _error(verb, "usage", "harness 'setup' started must be a boolean")
     repository = params.get("repository")
     if not isinstance(repository, str) or REPOSITORY_PATTERN.search(repository) is None:
         return _error(verb, "usage", "harness 'setup' repository must be written owner/name")
@@ -330,10 +368,11 @@ def _do_setup(verb: str, params: dict[str, Any]) -> tuple[str, int]:
         created = _run_docker(["volume", "create", volume])
         if created.returncode != 0:
             return _error(verb, "failed", f"docker volume create failed: {created.stderr.strip()}")
+        # started: false creates the container without ever starting it: an
+        # Unstarted Instance (harness protocol 1.3).
         run = _run_docker(
             [
-                "run",
-                "-d",
+                *(["run", "-d"] if started else ["create"]),
                 "--name",
                 name,
                 "--volume",
@@ -349,21 +388,31 @@ def _do_setup(verb: str, params: dict[str, Any]) -> tuple[str, int]:
         )
         if run.returncode != 0:
             _run_docker(["volume", "rm", volume])
-            return _error(verb, "failed", f"docker run failed: {run.stderr.strip()}")
+            docker_verb = "run" if started else "create"
+            return _error(verb, "failed", f"docker {docker_verb} failed: {run.stderr.strip()}")
         inspected = _run_docker(["inspect", "--format", "{{.Id}}", _image()])
         if inspected.returncode != 0:
             return _error(verb, "failed", f"docker inspect failed: {inspected.stderr.strip()}")
     except (OSError, subprocess.TimeoutExpired) as exc:
         return _error(verb, "failed", f"docker is unavailable: {exc}")
     _write_state({"container": name, "volume": volume, "data_path": "/data"})
-    volume_config = json.dumps({"repository": repository, "capabilities": sorted(capabilities)})
-    written = _write_volume_config(name, volume_config)
+    if started:
+        volume_config = json.dumps(
+            {"repository": repository, "capabilities": sorted(capabilities)}
+        )
+        written = _write_volume_config(name, volume_config)
+    else:
+        # The engine has never run, so the volume records no Target Repository;
+        # the capabilities stand for what a real engine's image declares.
+        written = _write_unstarted_volume_config(
+            volume, json.dumps({"capabilities": sorted(capabilities)})
+        )
     if written is not None:
         return _error(verb, "failed", written)
     startup_hold = False
     if isinstance(config, dict) and config.get("native.startup_hold") is True:
         startup_hold = True
-    if startup_hold:
+    if startup_hold and started:
         _exec_mutation(name, "doc['startup_hold']=True\n_save(doc)\nprint('{}')")
     return _ok(
         verb,
@@ -802,7 +851,19 @@ def _do_start_container(
         return _error(verb, "failed", f"docker is unavailable: {exc}")
     if started.returncode != 0:
         return _error(verb, "failed", f"docker start failed: {started.stderr.strip()}")
+    # The engine records its Target Repository on the volume when it starts:
+    # the first start of an Unstarted Instance writes it, later starts keep it.
     body = (
+        f"cfg_path={CONFIG_FILE!r}\n"
+        "try:\n"
+        "    cfg=json.load(open(cfg_path))\n"
+        "    assert isinstance(cfg,dict)\n"
+        "except Exception:\n"
+        "    cfg={}\n"
+        "if not cfg.get('repository') and os.environ.get('CONTRACT_REPOSITORY'):\n"
+        "    cfg['repository']=os.environ['CONTRACT_REPOSITORY']\n"
+        "    json.dump(cfg,open(cfg_path+'.tmp','w'),sort_keys=True)\n"
+        "    os.replace(cfg_path+'.tmp',cfg_path)\n"
         "now=_now()\n"
         "doc['engine_alive']=True\n"
         "doc['process_started_at']=now\n"
