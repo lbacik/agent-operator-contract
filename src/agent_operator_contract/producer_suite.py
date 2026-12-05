@@ -3367,13 +3367,20 @@ def scenario_halt_records_last_halt(
 def _exec_offline(
     ctx: SuiteContext, scenario_id: str, agentctl_argv: list[str]
 ) -> DockerResult | ScenarioOutcome:
-    """Run one Offline Read through ``docker run``; transport failure is an outcome."""
+    """Run one Offline Read through ``docker run``; transport failure is an outcome.
+
+    Binary stdout (a tar where one JSON document was due) is a failure too.
+    """
     if not ctx.image:
         return ScenarioOutcome(scenario_id, "failed", "no image for the offline read")
     try:
         return _docker_run(ctx, agentctl_argv)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return ScenarioOutcome(scenario_id, "failed", f"docker run failed: {exc}")
+    except UnicodeDecodeError:
+        return ScenarioOutcome(
+            scenario_id, "failed", f"{' '.join(agentctl_argv)} wrote binary stdout"
+        )
 
 
 def _offline_unsupported_checks(
@@ -5461,18 +5468,6 @@ def _check_unstarted_status(stdout: str, exit_code: int, ctx: SuiteContext) -> l
     return mismatches
 
 
-def _run_unstarted_read(
-    ctx: SuiteContext, scenario_id: str, agentctl_argv: list[str]
-) -> DockerResult | ScenarioOutcome:
-    """One Offline Read of the Unstarted Instance; binary stdout is a failure, not a crash."""
-    try:
-        return _exec_offline(ctx, scenario_id, agentctl_argv)
-    except UnicodeDecodeError:
-        return ScenarioOutcome(
-            scenario_id, "failed", f"{' '.join(agentctl_argv[3:])} wrote binary stdout"
-        )
-
-
 def scenario_unstarted_offline_reads(ctx: SuiteContext) -> ScenarioOutcome:
     """Offline Read of an Unstarted Instance gives the normative answers (spec 12.1, 1.4).
 
@@ -5487,7 +5482,7 @@ def scenario_unstarted_offline_reads(ctx: SuiteContext) -> ScenarioOutcome:
     if not ctx.image:
         return ScenarioOutcome(scenario_id, "not_run", "harness setup did not report an image")
     offline = ["--contract", "1", "--offline"]
-    answered = _run_unstarted_read(ctx, scenario_id, [*offline, "identity"])
+    answered = _exec_offline(ctx, scenario_id, [*offline, "identity"])
     if isinstance(answered, ScenarioOutcome):
         return answered
     problems = _check_ok_result(answered.stdout, answered.exit_code)
@@ -5496,13 +5491,13 @@ def scenario_unstarted_offline_reads(ctx: SuiteContext) -> ScenarioOutcome:
         problems = _check_unstarted_identity(identity, ctx, "identity")
     if problems:
         return ScenarioOutcome(scenario_id, "failed", "; ".join(problems))
-    answered = _run_unstarted_read(ctx, scenario_id, [*offline, "status"])
+    answered = _exec_offline(ctx, scenario_id, [*offline, "status"])
     if isinstance(answered, ScenarioOutcome):
         return answered
     problems = _check_unstarted_status(answered.stdout, answered.exit_code, ctx)
     if problems:
         return ScenarioOutcome(scenario_id, "failed", "; ".join(problems))
-    answered = _run_unstarted_read(ctx, scenario_id, [*offline, "attempts", "list"])
+    answered = _exec_offline(ctx, scenario_id, [*offline, "attempts", "list"])
     if isinstance(answered, ScenarioOutcome):
         return answered
     problems = _check_attempts_list_result(answered.stdout, answered.exit_code)
@@ -5517,7 +5512,7 @@ def scenario_unstarted_offline_reads(ctx: SuiteContext) -> ScenarioOutcome:
         ["attempts", "show", UNSTARTED_ATTEMPT_ID],
         ["attempts", "export", UNSTARTED_ATTEMPT_ID],
     ):
-        answered = _run_unstarted_read(ctx, scenario_id, [*offline, *operation])
+        answered = _exec_offline(ctx, scenario_id, [*offline, *operation])
         if isinstance(answered, ScenarioOutcome):
             return answered
         problems = _check_error(answered.stdout, answered.exit_code, "not_found")
@@ -5544,7 +5539,7 @@ def scenario_unstarted_probe_queue_list(ctx: SuiteContext) -> ScenarioOutcome:
         return ScenarioOutcome(scenario_id, "not_run", "harness setup did not report an image")
     if not ctx.volumes:
         return ScenarioOutcome(scenario_id, "not_run", "harness setup did not report volumes")
-    answered = _run_unstarted_read(ctx, scenario_id, ["--contract", "1", "--offline", "identity"])
+    answered = _exec_offline(ctx, scenario_id, ["--contract", "1", "--offline", "identity"])
     if isinstance(answered, ScenarioOutcome):
         return answered
     problems = _check_ok_result(answered.stdout, answered.exit_code)

@@ -212,6 +212,28 @@ def _exec_mutation(
         return None, f"engine mutation returned non-JSON: {completed.stdout!r}"
 
 
+def _write_config_with(docker_args: list[str], config: str) -> str | None:
+    """Write ``config`` atomically to the volume's config file with ``python3 -``.
+
+    ``docker_args`` is the Docker invocation that runs ``python3 -`` with the
+    volume at ``/data``. Returns a problem description, or None on success.
+    """
+    script = (
+        "import os\n"
+        f"path={CONFIG_FILE!r}\n"
+        "tmp=path+'.tmp'\n"
+        f"open(tmp,'w').write({config!r})\n"
+        "os.replace(tmp,path)\n"
+    )
+    try:
+        completed = _run_docker(docker_args, stdin_text=script)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"docker is unavailable: {exc}"
+    if completed.returncode != 0:
+        return f"writing the instance configuration failed: {completed.stderr.strip()}"
+    return None
+
+
 def _write_volume_config(container: str, config: str) -> str | None:
     """Store the instance configuration on the volume for Offline Reads.
 
@@ -219,63 +241,36 @@ def _write_volume_config(container: str, config: str) -> str | None:
     ``agentctl`` reads repository and capabilities from this file instead.
     Returns a problem description, or None on success.
     """
-    script = (
-        "import os\n"
-        f"path={CONFIG_FILE!r}\n"
-        "tmp=path+'.tmp'\n"
-        f"open(tmp,'w').write({config!r})\n"
-        "os.replace(tmp,path)\n"
+    return _write_config_with(
+        ["exec", "-i", "--user", "agent", container, "python3", "-"], config
     )
-    try:
-        completed = _run_docker(
-            ["exec", "-i", "--user", "agent", container, "python3", "-"],
-            stdin_text=script,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return f"docker is unavailable: {exc}"
-    if completed.returncode != 0:
-        return f"writing the instance configuration failed: {completed.stderr.strip()}"
-    return None
 
 
 def _write_unstarted_volume_config(volume: str, config: str) -> str | None:
     """Store the configuration of an Unstarted Instance without starting its container.
 
     A throwaway container of the same image, never the instance's own, writes
-    the file to the fresh volume as the exec user. Returns a problem
+    the file to the fresh state volume as the exec user. Returns a problem
     description, or None on success.
     """
-    script = (
-        "import os\n"
-        f"path={CONFIG_FILE!r}\n"
-        "tmp=path+'.tmp'\n"
-        f"open(tmp,'w').write({config!r})\n"
-        "os.replace(tmp,path)\n"
+    return _write_config_with(
+        [
+            "run",
+            "--rm",
+            "-i",
+            "--network",
+            "none",
+            "--user",
+            "agent",
+            "--volume",
+            f"{volume}:/data",
+            "--entrypoint",
+            "python3",
+            _image(),
+            "-",
+        ],
+        config,
     )
-    try:
-        completed = _run_docker(
-            [
-                "run",
-                "--rm",
-                "-i",
-                "--network",
-                "none",
-                "--user",
-                "agent",
-                "--volume",
-                f"{volume}:/data",
-                "--entrypoint",
-                "python3",
-                _image(),
-                "-",
-            ],
-            stdin_text=script,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return f"docker is unavailable: {exc}"
-    if completed.returncode != 0:
-        return f"writing the instance configuration failed: {completed.stderr.strip()}"
-    return None
 
 
 def _archive_snapshot_snippet(aid_expr: str, target: str, indent: str = "") -> str:

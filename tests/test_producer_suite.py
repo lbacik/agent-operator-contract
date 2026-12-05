@@ -232,7 +232,7 @@ class _FakeProducer:
         self.unstarted_flaws: set[str] = set()
 
     def become_unstarted(self) -> None:
-        """Model ``setup`` with ``started: false``: a fresh volume the engine never ran on.
+        """Model ``setup`` with ``started: false``: an Unstarted Instance whose engine never ran.
 
         Everything recorded so far is dropped and the container is not
         running. ``unstarted_flaws`` models broken producers:
