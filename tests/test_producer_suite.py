@@ -3928,3 +3928,109 @@ def test_unstarted_start_identity_fails_when_the_repository_stays_unknown(
 
     assert outcome.status == "failed"
     assert "repository" in outcome.detail
+
+
+def _sigterm_harness(
+    monkeypatch: pytest.MonkeyPatch, producer: _FakeProducer, *, graceful: bool
+) -> None:
+    """Harness override for ``stop-after-claim-sigterm`` in both SIGTERM modes.
+
+    Beyond ``_support_claims``, it serves ``terminate`` (SIGTERM) and keeps the
+    durable ``stop`` record consistent: a graceful SIGTERM finalizes the active
+    Attempt before exiting like the coding-agent Worker, while an interrupting
+    SIGTERM leaves the Attempt for restart recovery like the stub producer.
+    Every ``release`` that leaves no recovery and no active Attempt completes an
+    accepted ``stop``, so the final ``stop`` read is ``completed``.
+    """
+    _support_claims(monkeypatch, producer)
+    inner = producer_suite._call_harness
+
+    def harness(
+        cmd: Any, verb: str, params: dict[str, Any], timeout: float
+    ) -> producer_suite.HarnessResult:
+        if verb == "terminate":
+            active = producer.active_attempt
+            if graceful:
+                if isinstance(active, dict):
+                    if not isinstance(active.get("outcome_native"), str):
+                        active["outcome_native"] = "interrupted"
+                        active["outcome_reason"] = "shutdown"
+                    producer._finish_active("finished", str(active.get("outcome_native")))
+                producer.recovery_pending = False
+                producer.alive = False
+                for entry in producer.commands.values():
+                    record = entry["record"]
+                    if record["kind"] == "stop" and record["acknowledgement"] == "accepted":
+                        record["acknowledgement"] = "completed"
+                return producer_suite.HarnessResult("ok", {"signal": "SIGTERM"}, "")
+            if isinstance(active, dict):
+                active["interrupted"] = True
+            producer.recovery_pending = True
+            producer.alive = False
+            return producer_suite.HarnessResult("ok", {"signal": "SIGTERM"}, "")
+        result = inner(cmd, verb, params, timeout)
+        if verb == "release" and not producer.recovery_pending and producer.active_attempt is None:
+            for entry in producer.commands.values():
+                record = entry["record"]
+                if record["kind"] == "stop" and record["acknowledgement"] == "accepted":
+                    record["acknowledgement"] = "completed"
+        return result
+
+    monkeypatch.setattr(producer_suite, "_call_harness", harness)
+
+
+def test_stop_after_claim_sigterm_graceful_finalization_passes(
+    fakes: _FakeProducer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sigterm_harness(monkeypatch, fakes, graceful=True)
+    monkeypatch.setattr(producer_suite, "POLL_INTERVAL_S", 0.0)
+
+    outcome = producer_suite.scenario_stop_after_claim_sigterm(CTX, ["fake-harness"])
+
+    assert outcome.status == "passed", outcome.detail
+    assert fakes.alive
+    assert not fakes.startup
+    assert fakes.active_attempt is None
+    assert fakes.finished_attempts
+    assert fakes.eligible == set()
+
+
+def test_stop_after_claim_sigterm_restart_recovery_passes(
+    fakes: _FakeProducer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sigterm_harness(monkeypatch, fakes, graceful=False)
+    monkeypatch.setattr(producer_suite, "POLL_INTERVAL_S", 0.0)
+
+    outcome = producer_suite.scenario_stop_after_claim_sigterm(CTX, ["fake-harness"])
+
+    assert outcome.status == "passed", outcome.detail
+    assert fakes.alive
+    assert not fakes.startup
+    assert not fakes.recovery_pending
+    assert fakes.active_attempt is None
+    assert fakes.finished_attempts
+    assert fakes.eligible == set()
+
+
+def test_stop_after_claim_sigterm_recovery_timeout_is_actionable(
+    fakes: _FakeProducer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sigterm_harness(monkeypatch, fakes, graceful=False)
+    inner = producer_suite._call_harness
+
+    def never_settles(
+        cmd: Any, verb: str, params: dict[str, Any], timeout: float
+    ) -> producer_suite.HarnessResult:
+        if verb == "release" and not fakes.startup and fakes.recovery_pending:
+            return producer_suite.HarnessResult("ok", {"released": False}, "")
+        return inner(cmd, verb, params, timeout)
+
+    monkeypatch.setattr(producer_suite, "_call_harness", never_settles)
+    monkeypatch.setattr(producer_suite, "POLL_INTERVAL_S", 0.0)
+    ctx = dataclasses.replace(CTX, timeout=0.0)
+
+    outcome = producer_suite.scenario_stop_after_claim_sigterm(ctx, ["fake-harness"])
+
+    assert outcome.status == "failed"
+    assert "did not settle within 0s" in outcome.detail
+    assert "recovering" in outcome.detail
