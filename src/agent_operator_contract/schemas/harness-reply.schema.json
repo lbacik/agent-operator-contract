@@ -179,7 +179,7 @@
             "properties": {
               "point": {
                 "type": "string",
-                "enum": ["before-claim", "after-claim", "native-phase", "after-outcome"]
+                "enum": ["before-claim", "after-claim", "native-phase", "after-outcome", "during-export"]
               },
               "attempt_id": {
                 "type": ["string", "null"],

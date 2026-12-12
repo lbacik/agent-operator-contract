@@ -225,6 +225,7 @@ class _FakeProducer:
         self.extra_events: list[dict[str, Any]] = []
         self.hold: dict[str, Any] | None = None
         self.snapshots: dict[str, list[dict[str, Any]]] = {}
+        self.on_demand_manifest = False
         self.grown: dict[str, bytes] = {}
         self.tracker: dict[str, Any] = {"state": "ok"}
         self.queue_flaws: set[str] = set()
@@ -369,6 +370,8 @@ class _FakeProducer:
         ]
 
     def _manifest_for(self, attempt_id: str) -> list[dict[str, Any]]:
+        if self.on_demand_manifest:
+            return self._fresh_manifest(attempt_id)
         snapshot = self.snapshots.get(attempt_id)
         if snapshot is not None:
             return [dict(entry) for entry in snapshot]
@@ -1968,6 +1971,86 @@ def _serve_export(producer: _FakeProducer, argv: list[str]) -> _FakeExportProc:
     return _FakeExportProc(io.BytesIO(stream.getvalue()))
 
 
+class _TornExportProc:
+    """Streaming export whose manifest is fixed before growth, files after.
+
+    Mirrors the stub producer under a ``during-export`` hold: the manifest
+    entries are captured when the export starts (before ``grow-archive``),
+    ``export-manifest-ready`` is available on stderr at once so the suite can
+    coordinate the growth deterministically, and the file bytes are read when
+    the stream is drained (after the growth), so the same export tears even
+    for an on-demand manifest.
+    """
+
+    def __init__(
+        self,
+        producer: "_FakeProducer",
+        attempt_id: str,
+        paths: list[str],
+        entries: list[dict[str, Any]],
+        summary: dict[str, Any],
+    ) -> None:
+        self._producer = producer
+        self._attempt_id = attempt_id
+        self._paths = paths
+        self._entries = entries
+        self._summary = summary
+        self.stdout: Any = io.BytesIO(b"")
+        self.stderr: Any = io.BytesIO(b"export-manifest-ready\n")
+        self.returncode: int | None = 0
+
+    def kill(self) -> None:
+        return None
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+    def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode="w") as archive:
+            manifest = {
+                "contract": "1.0",
+                "attempt": self._summary,
+                "files": self._entries,
+            }
+            payload = (json.dumps(manifest, sort_keys=True) + "\n").encode()
+            info = tarfile.TarInfo("manifest.json")
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+            for entry in self._entries:
+                data = self._producer._archive_files(self._attempt_id)[str(entry["path"])]
+                info = tarfile.TarInfo(str(entry["path"]))
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        return stream.getvalue(), b""
+
+
+def _serve_torn_export(producer: _FakeProducer, argv: list[str]) -> Any:
+    """Start a held export: manifest now, file bytes at drain time."""
+    attempt_id = argv[4]
+    paths = [argv[index + 1] for index, arg in enumerate(argv) if arg == "--path"]
+    summaries: list[dict[str, Any]] = []
+    if producer.active_attempt is not None:
+        summaries.append(producer._summary_doc(producer.active_attempt, None))
+    summaries.extend(producer.finished_attempts)
+    summary = next((entry for entry in summaries if entry["attempt_id"] == attempt_id), None)
+    if summary is None:
+        proc = _FakeExportProc(io.BytesIO(b""))
+        proc.returncode = 5
+        return proc
+    entries = producer._manifest_for(attempt_id)
+    if paths:
+        known = {entry["path"] for entry in entries}
+        if any(path not in known for path in paths):
+            proc = _FakeExportProc(io.BytesIO(b""))
+            proc.returncode = 5
+            return proc
+        entries = [entry for entry in entries if entry["path"] in paths]
+    if isinstance(producer.hold, dict) and producer.hold.get("point") == "during-export":
+        return _TornExportProc(producer, attempt_id, paths, entries, summary)
+    return _serve_export(producer, argv)
+
+
 def test_budget_export_passes_with_a_claim(
     fakes: _FakeProducer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2102,17 +2185,64 @@ def test_export_torn_read_passes_when_a_file_grows(
 ) -> None:
     _support_claims(monkeypatch, fakes)
 
-    def finality_export(
-        docker: str, container: str, exec_user: str, argv: list[str]
-    ) -> _FakeExportProc:
-        return _serve_export(fakes, argv)
+    def torn_export(docker: str, container: str, exec_user: str, argv: list[str]) -> Any:
+        return _serve_torn_export(fakes, argv)
 
-    monkeypatch.setattr(producer_suite, "_popen_export", finality_export)
+    monkeypatch.setattr(producer_suite, "_popen_export", torn_export)
 
     outcome = producer_suite.scenario_export_torn_read(CTX, ["fake-harness"])
 
     assert outcome.status == "passed", outcome.detail
     assert fakes.eligible == set()
+
+
+def test_export_torn_read_passes_with_an_on_demand_manifest(
+    fakes: _FakeProducer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An exporter that rebuilds the unsealed manifest per export still tears.
+
+    The manifest is captured when the held export starts (before growth) and
+    the file bytes are read when it drains (after growth), so the same
+    export mismatches by size or hash.
+    """
+    fakes.on_demand_manifest = True
+    _support_claims(monkeypatch, fakes)
+
+    def torn_export(docker: str, container: str, exec_user: str, argv: list[str]) -> Any:
+        return _serve_torn_export(fakes, argv)
+
+    monkeypatch.setattr(producer_suite, "_popen_export", torn_export)
+
+    outcome = producer_suite.scenario_export_torn_read(CTX, ["fake-harness"])
+
+    assert outcome.status == "passed", outcome.detail
+    assert fakes.eligible == set()
+
+
+def test_export_torn_read_is_not_run_without_during_export_hold(
+    fakes: _FakeProducer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _support_claims(monkeypatch, fakes)
+    inner = producer_suite._call_harness
+
+    def no_hold(
+        cmd: Any, verb: str, params: dict[str, Any], timeout: float
+    ) -> producer_suite.HarnessResult:
+        if verb == "hold" and params.get("point") == "during-export":
+            return producer_suite.HarnessResult("unsupported", None, "hold-point:during-export")
+        return inner(cmd, verb, params, timeout)
+
+    monkeypatch.setattr(producer_suite, "_call_harness", no_hold)
+
+    def torn_export(docker: str, container: str, exec_user: str, argv: list[str]) -> Any:
+        return _serve_torn_export(fakes, argv)
+
+    monkeypatch.setattr(producer_suite, "_popen_export", torn_export)
+
+    outcome = producer_suite.scenario_export_torn_read(CTX, ["fake-harness"])
+
+    assert outcome.status == "not_run"
+    assert "during-export" in outcome.detail
 
 
 def test_export_torn_read_fails_when_the_archive_never_grows(
@@ -2132,12 +2262,10 @@ def test_export_torn_read_fails_when_the_archive_never_grows(
 
     monkeypatch.setattr(producer_suite, "_call_harness", no_grow)
 
-    def finality_export(
-        docker: str, container: str, exec_user: str, argv: list[str]
-    ) -> _FakeExportProc:
-        return _serve_export(fakes, argv)
+    def torn_export(docker: str, container: str, exec_user: str, argv: list[str]) -> Any:
+        return _serve_torn_export(fakes, argv)
 
-    monkeypatch.setattr(producer_suite, "_popen_export", finality_export)
+    monkeypatch.setattr(producer_suite, "_popen_export", torn_export)
 
     outcome = producer_suite.scenario_export_torn_read(CTX, ["fake-harness"])
 

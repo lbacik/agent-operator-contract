@@ -383,6 +383,31 @@ def _read_first_byte(proc: subprocess.Popen[bytes], budget_s: float) -> tuple[by
     return (chunk[0] if chunk else b""), time.monotonic() - started
 
 
+def _read_export_ready(proc: subprocess.Popen[bytes], budget_s: float) -> tuple[bool, float]:
+    """Wait for a held export's ``export-manifest-ready`` stderr line.
+
+    While ``during-export`` is held the producer determines its manifest,
+    writes this single line to stderr (flushed) and pauses before reading
+    file entries, so the suite can run ``grow-archive`` deterministically
+    after the manifest snapshot and before that file is streamed.
+    """
+    chunk: list[bytes] = []
+
+    def _read() -> None:
+        try:
+            data = proc.stderr.readline() if proc.stderr is not None else b""
+        except (OSError, ValueError):
+            data = b""
+        chunk.append(data)
+
+    started = time.monotonic()
+    reader = threading.Thread(target=_read, daemon=True)
+    reader.start()
+    reader.join(budget_s)
+    line = chunk[0] if chunk else b""
+    return b"export-manifest-ready" in line, time.monotonic() - started
+
+
 def _stop_export(proc: subprocess.Popen[bytes]) -> None:
     """Terminate a streaming export after its first bytes were measured."""
     with contextlib.suppress(OSError, ValueError):
@@ -1833,9 +1858,16 @@ def scenario_sealed_after_outcome(ctx: SuiteContext, harness_cmd: Sequence[str])
 def scenario_export_torn_read(ctx: SuiteContext, harness_cmd: Sequence[str]) -> ScenarioOutcome:
     """Export of an unsealed archive while a file grows (spec section 14).
 
-    The first export validates, then ``grow-archive`` moves the bytes under
-    the snapshot manifest and the second export carries the torn read: a file
-    whose ``sha256`` no longer matches its manifest entry.
+    The first export validates. The second export is paused by a
+    ``during-export`` hold after its manifest is determined: the suite waits
+    for the ``export-manifest-ready`` stderr line (which proves the manifest
+    snapshot is taken),
+    runs ``grow-archive`` while the export is paused, releases and
+    expects the torn read in the same export: streamed file bytes that no
+    longer match the manifest entry by size or ``sha256``. The growth lands
+    after the manifest snapshot and before that file is streamed, so the
+    mismatch holds even for an exporter that builds the unsealed manifest on
+    demand.
     """
     scenario_id = "export-torn-read"
     issue = 114
@@ -1869,22 +1901,65 @@ def scenario_export_torn_read(ctx: SuiteContext, harness_cmd: Sequence[str]) -> 
         ctx,
         harness_cmd,
         scenario_id,
-        "grow-archive",
-        {"attempt_id": attempt_id, "append_bytes": 64},
+        "hold",
+        {"point": "during-export", "scope": "active"},
     )
     if outcome is not None:
         _drop_issue(ctx, harness_cmd, scenario_id, issue)
         return outcome
-    grown, outcome = _drain_export(ctx, scenario_id, attempt_id)
-    if outcome is not None or grown is None:
+    try:
+        proc = _popen_export(
+            ctx.docker,
+            ctx.container,
+            ctx.exec_user,
+            ["--contract", "1", "attempts", "export", attempt_id],
+        )
+    except OSError as exc:
+        _harness(ctx, harness_cmd, scenario_id, "release", {})
         _drop_issue(ctx, harness_cmd, scenario_id, issue)
-        return outcome or ScenarioOutcome(scenario_id, "failed", "no export stream")
+        return ScenarioOutcome(scenario_id, "failed", f"export did not start: {exc}")
+    ready, elapsed = _read_export_ready(proc, EXPORT_FIRST_BYTE_BUDGET_S)
+    if not ready:
+        _stop_export(proc)
+        _harness(ctx, harness_cmd, scenario_id, "release", {})
+        _drop_issue(ctx, harness_cmd, scenario_id, issue)
+        return ScenarioOutcome(
+            scenario_id,
+            "failed",
+            f"export did not signal its manifest snapshot after {elapsed:.2f}s",
+        )
+    _, outcome = _harness(
+        ctx,
+        harness_cmd,
+        scenario_id,
+        "grow-archive",
+        {"attempt_id": attempt_id, "append_bytes": 64},
+    )
+    if outcome is not None:
+        _stop_export(proc)
+        _harness(ctx, harness_cmd, scenario_id, "release", {})
+        _drop_issue(ctx, harness_cmd, scenario_id, issue)
+        return outcome
+    _, outcome = _harness(ctx, harness_cmd, scenario_id, "release", {})
+    if outcome is not None:
+        _stop_export(proc)
+        _drop_issue(ctx, harness_cmd, scenario_id, issue)
+        return outcome
+    try:
+        grown, _ = proc.communicate(timeout=ctx.timeout)
+    except subprocess.TimeoutExpired:
+        _stop_export(proc)
+        _drop_issue(ctx, harness_cmd, scenario_id, issue)
+        return ScenarioOutcome(scenario_id, "failed", "export did not finish")
+    if proc.returncode != 0:
+        _drop_issue(ctx, harness_cmd, scenario_id, issue)
+        return ScenarioOutcome(scenario_id, "failed", f"export exited {proc.returncode}")
     problems = _check_export_stream(grown, attempt_id)
     if not problems:
         _drop_issue(ctx, harness_cmd, scenario_id, issue)
         return ScenarioOutcome(scenario_id, "failed", "expected a torn read after the archive grew")
     # A grown file tears the read either by size or by hash: both mean the
-    # streamed bytes no longer match the snapshot manifest entry.
+    # streamed bytes no longer match the manifest entry of the same export.
     torn = any("sha256" in problem or "bytes, not" in problem for problem in problems)
     if not torn:
         _drop_issue(ctx, harness_cmd, scenario_id, issue)

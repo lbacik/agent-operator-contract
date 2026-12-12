@@ -31,6 +31,7 @@ import json
 import os
 import sys
 import tarfile
+import time
 from typing import Any
 
 from agent_operator_contract import CONTRACT_MAJOR, documents, shared
@@ -1940,6 +1941,28 @@ def _run_locked_mutation(parsed: shared.ParsedCall) -> int:
         _release_lock(handle)
 
 
+def _during_export_held() -> bool:
+    """Whether a ``during-export`` hold is armed (spec section 15.1)."""
+    path = _state_path()
+    if path is None:
+        return False
+    try:
+        with open(path, encoding="utf-8") as handle:
+            doc = json.load(handle)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(doc, dict):
+        return False
+    hold = doc.get("hold")
+    return isinstance(hold, dict) and hold.get("point") == "during-export"
+
+
+def _wait_for_export_release() -> None:
+    """Block until the ``during-export`` hold clears (suite ``release``)."""
+    while _during_export_held():
+        time.sleep(0.05)
+
+
 def _do_attempts_export(
     state: dict[str, Any], arguments: dict[str, Any], offline: bool = False
 ) -> int:
@@ -1949,9 +1972,15 @@ def _do_attempts_export(
     path answers ``not_found`` before streaming starts. The manifest is the
     stored snapshot when one exists (unsealed after its outcome, or sealed),
     while the file bytes are current: a file that grew while unsealed no
-    longer matches its snapshot, the torn read of spec section 14. A
-    non-zero exit after streaming started means the consumer discards output.
-    Offline the volume is mounted read-only, so no archive file is written.
+    longer matches its snapshot, the torn read of spec section 14. While a
+    ``during-export`` hold is armed the manifest is determined first, a
+    single ``export-manifest-ready`` line is written to stderr (flushed),
+    then the export pauses before reading file entries until ``release``: a
+    concurrent ``grow-archive`` then tears the same export even for an
+    exporter that builds the unsealed manifest on demand. A non-zero exit
+    after streaming
+    started means the consumer discards output. Offline the volume is mounted
+    read-only, so no archive file is written and no hold is honored.
     """
     attempt_id = arguments.get("attempt_id")
     assert isinstance(attempt_id, str)
@@ -1986,39 +2015,72 @@ def _do_attempts_export(
         files = [entry for entry in files if entry["path"] in wanted]
     manifest = {"contract": shared.CONTRACT_VERSION, "attempt": summary, "files": files}
     manifest_bytes = (json.dumps(manifest, sort_keys=True) + "\n").encode("utf-8")
-    # Stream current bytes (which may have grown past a snapshot manifest).
-    if not offline:
-        _write_archives(state)
-    payloads: dict[str, bytes] = {}
-    for entry in files:
-        name = str(entry["path"])
-        data = _read_archive_bytes(attempt_id, name)
-        if data is None:
-            lines: list[str] = []
-            events = state.get("recent_events")
-            if isinstance(events, list) and name == "events.jsonl":
-                for event in events:
-                    if isinstance(event, dict) and event.get("attempt_id") == attempt_id:
-                        lines.append(json.dumps(event, sort_keys=True))
-                data = ("".join(line + "\n" for line in lines)).encode("utf-8")
-            else:
-                data = (
-                    json.dumps({"attempt_id": attempt_id, "stream": "transcript"}).encode()
-                    + b"\n"
-                )
-        payloads[name] = data
+    if not offline and _during_export_held():
+        # The manifest snapshot is determined: signal the suite on stderr
+        # (flushed) so it can run ``grow-archive`` deterministically after
+        # the snapshot and before file entries are read. Stdout stays tar
+        # buffered, so the suite must not wait for manifest bytes here.
+        try:
+            print("export-manifest-ready", file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
     stream = sys.stdout.buffer
-    with tarfile.open(fileobj=stream, mode="w|") as archive:
+    archive = tarfile.open(fileobj=stream, mode="w|")
+    try:
         info = tarfile.TarInfo("manifest.json")
         info.size = len(manifest_bytes)
         archive.addfile(info, io.BytesIO(manifest_bytes))
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+        live_state = state
+        if not offline and _during_export_held():
+            _wait_for_export_release()
+            try:
+                fresh, _ = _load_state()
+            except Exception:
+                fresh = state
+            if isinstance(fresh, dict):
+                live_state = fresh
+        # Read current bytes after the pause (which may have grown past the
+        # snapshot manifest). The transcript is created once and never
+        # rewritten, so a grow survives; the events file is regenerated.
+        if not offline:
+            _write_archives(live_state)
+        payloads: dict[str, bytes] = {}
+        for entry in files:
+            name = str(entry["path"])
+            data = _read_archive_bytes(attempt_id, name)
+            if data is None:
+                lines: list[str] = []
+                events = live_state.get("recent_events")
+                if isinstance(events, list) and name == "events.jsonl":
+                    for event in events:
+                        if isinstance(event, dict) and event.get("attempt_id") == attempt_id:
+                            lines.append(json.dumps(event, sort_keys=True))
+                    data = ("".join(line + "\n" for line in lines)).encode("utf-8")
+                else:
+                    data = (
+                        json.dumps({"attempt_id": attempt_id, "stream": "transcript"}).encode()
+                        + b"\n"
+                    )
+            payloads[name] = data
         for entry in files:
             name = str(entry["path"])
             data = payloads[name]
             info = tarfile.TarInfo(name)
             info.size = len(data)
             archive.addfile(info, io.BytesIO(data))
-    stream.flush()
+    finally:
+        try:
+            archive.close()
+        except (OSError, ValueError):
+            pass
+    try:
+        stream.flush()
+    except (OSError, ValueError):
+        pass
     return 0
 
 

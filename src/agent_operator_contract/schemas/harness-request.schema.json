@@ -99,7 +99,7 @@
             "properties": {
               "point": {
                 "type": "string",
-                "enum": ["before-claim", "after-claim", "native-phase", "after-outcome"]
+                "enum": ["before-claim", "after-claim", "native-phase", "after-outcome", "during-export"]
               },
               "phase": {
                 "type": "string",
@@ -109,7 +109,7 @@
               "scope": {
                 "type": "string",
                 "enum": ["next", "active"],
-                "description": "Hold the next Attempt (next) or the currently active one (active); the default holds the active Attempt when one exists, else the next."
+                "description": "Hold the next Attempt (next) or the currently active one (active); the default holds the active Attempt when one exists, else the next. At point during-export the scope selects whose export pauses."
               }
             },
             "additionalProperties": false,

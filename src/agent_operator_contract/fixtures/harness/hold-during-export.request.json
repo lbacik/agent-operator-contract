@@ -1,0 +1,7 @@
+{
+  "verb": "hold",
+  "params": {
+    "point": "during-export",
+    "scope": "active"
+  }
+}

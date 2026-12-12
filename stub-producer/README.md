@@ -44,7 +44,11 @@ them. It is built as a Docker image in CI and never published.
   first half of the eligible issues (rounded up) and answer `complete: false`, and `ok`
   restores whole reads. Since harness protocol 1.3, `setup` with
   `started: false` creates an Unstarted Instance: `docker create` instead of
-  `docker run`, so the container never starts. State mutations run
+  `docker run`, so the container never starts. Since harness protocol 1.4,
+  `hold` at `during-export` pauses the next `attempts export` after its
+  manifest is determined (signalled with `export-manifest-ready` on stderr)
+  so a concurrent `grow-archive` tears the same export even
+  for an on-demand manifest. State mutations run
   inside the container over `docker exec`, so the stub engine honors holds,
   crashes, Halts, deferred publication and Retained Attempts across
   restarts.
