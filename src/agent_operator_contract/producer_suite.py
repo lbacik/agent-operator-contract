@@ -2690,7 +2690,7 @@ def scenario_stop_before_claim_crash(
 def scenario_stop_after_claim_sigterm(
     ctx: SuiteContext, harness_cmd: Sequence[str]
 ) -> ScenarioOutcome:
-    """``stop`` after the Claim boundary, then SIGTERM: the Attempt finishes."""
+    """``stop`` after the Claim boundary, then SIGTERM: recovery settles any remaining effects."""
     scenario_id = "stop-after-claim-sigterm"
     settled = _settle(ctx, harness_cmd, scenario_id)
     if settled is not None:
@@ -2754,19 +2754,47 @@ def scenario_stop_after_claim_sigterm(
         return outcome
     snapshot, outcome = _snapshot(ctx, scenario_id)
     if outcome is not None or snapshot is None:
-        return outcome or ScenarioOutcome(scenario_id, "failed", "no status while recovering")
-    if snapshot["instance"]["state"] != "recovering":
+        return outcome or ScenarioOutcome(scenario_id, "failed", "no status after startup")
+    state = snapshot["instance"]["state"]
+    if state == "recovering":
+        deadline = time.monotonic() + ctx.timeout
+        while True:
+            _, outcome = _harness(ctx, harness_cmd, scenario_id, "release", {})
+            if outcome is not None:
+                return outcome
+            snapshot, outcome = _snapshot(ctx, scenario_id)
+            if outcome is not None or snapshot is None:
+                return outcome or ScenarioOutcome(
+                    scenario_id, "failed", "no status while recovery settles"
+                )
+            state = snapshot["instance"]["state"]
+            if state != "recovering":
+                break
+            if time.monotonic() >= deadline:
+                return ScenarioOutcome(
+                    scenario_id,
+                    "failed",
+                    f"recovery did not settle within {ctx.timeout:g}s;"
+                    f" last seen 'recovering' for attempt {attempt_id}",
+                )
+            time.sleep(POLL_INTERVAL_S)
+    elif state != "paused":
         return ScenarioOutcome(
             scenario_id,
             "failed",
-            f"expected recovering after startup, got {snapshot['instance']['state']!r}",
+            "expected paused when the SIGTERM finalized the attempt"
+            f" or recovering when effects remain, got {state!r}",
         )
-    _, outcome = _harness(ctx, harness_cmd, scenario_id, "release", {})
-    if outcome is not None:
-        return outcome
-    snapshot, outcome = _snapshot(ctx, scenario_id)
-    if outcome is not None or snapshot is None:
-        return outcome or ScenarioOutcome(scenario_id, "failed", "no status after recovery")
+    if snapshot["instance"]["state"] != "paused":
+        return ScenarioOutcome(
+            scenario_id,
+            "failed",
+            f"expected paused once the attempt finishes, got {snapshot['instance']['state']!r}",
+        )
+    if snapshot["intake"]["state"] != "closed":
+        return ScenarioOutcome(
+            scenario_id, "failed", f"intake must stay closed, got {snapshot['intake']['state']!r}"
+        )
     if snapshot["current_attempt"] is not None:
         return ScenarioOutcome(scenario_id, "failed", "the interrupted attempt must finish")
     finished = snapshot["last_finished"]
@@ -5721,7 +5749,7 @@ SCENARIOS: tuple[Scenario, ...] = (
     ),
     Scenario(
         "stop-after-claim-sigterm",
-        "stop after the claim boundary, then SIGTERM: the attempt finishes",
+        "stop after the claim boundary, then SIGTERM: recovery settles any remaining effects",
     ),
     Scenario(
         "stop-during-starting",
