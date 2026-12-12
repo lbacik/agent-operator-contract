@@ -20,7 +20,7 @@ import time
 import uuid
 from typing import Any
 
-HARNESS_VERSION = "1.3"
+HARNESS_VERSION = "1.4"
 
 KNOWN_VERBS = (
     "setup",
@@ -60,7 +60,7 @@ NATIVE_OUTCOMES = (
     "handoff",
 )
 
-HOLD_POINTS = ("before-claim", "after-claim", "native-phase", "after-outcome")
+HOLD_POINTS = ("before-claim", "after-claim", "native-phase", "after-outcome", "during-export")
 
 TRACKER_STATES = ("ok", "unavailable", "partial")
 """Every ``set-tracker`` state; the stub's fake tracker simulates all three."""

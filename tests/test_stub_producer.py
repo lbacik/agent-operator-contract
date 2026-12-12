@@ -891,6 +891,14 @@ def test_harness_hold_without_instance_answers_failed(tmp_path: Path) -> None:
     assert doc["error"]["code"] == "failed"
 
 
+def test_harness_hold_points_match_library() -> None:
+    import runpy
+
+    namespace = runpy.run_path(str(HARNESS), run_name="stub_harness_consts")
+
+    assert tuple(namespace["HOLD_POINTS"]) == documents.HOLD_POINTS
+
+
 def test_harness_crash_points_match_library() -> None:
     import runpy
 
@@ -2068,8 +2076,10 @@ def test_stub_sealed_after_outcome_freezes_the_manifest(tmp_path: Path) -> None:
     assert json.loads(sealed_grow.stdout)["error"]["code"] == "failed"
 
 
-def test_stub_export_torn_read_after_archive_growth(tmp_path: Path) -> None:
-    """A file grown while unsealed tears the next export against its snapshot."""
+def test_stub_export_torn_read_during_export(tmp_path: Path) -> None:
+    """A file grown mid-export tears the same export after its manifest."""
+    import threading
+
     agentctl_env, harness_env = _stub_stack(tmp_path)
     attempt_id = _stub_claim(agentctl_env, harness_env, 302)
 
@@ -2081,16 +2091,44 @@ def test_stub_export_torn_read_after_archive_growth(tmp_path: Path) -> None:
     assert documents.validate_export_manifest(manifest) == []
     assert _mismatches(manifest, members) == []
 
+    held = _harness_verb(harness_env, "hold", {"point": "during-export", "scope": "active"})
+    assert held["point"] == "during-export"
+
+    proc = subprocess.Popen(
+        [sys.executable, str(AGENTCTL), "--contract", "1", "attempts", "export", attempt_id],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=agentctl_env,
+    )
+    assert proc.stderr is not None
+    ready: list[bytes] = []
+
+    def _read_ready() -> None:
+        try:
+            assert proc.stderr is not None
+            ready.append(proc.stderr.readline())
+        except (OSError, ValueError):
+            ready.append(b"")
+
+    reader = threading.Thread(target=_read_ready, daemon=True)
+    reader.start()
+    reader.join(timeout=10.0)
+    assert ready
+    assert b"export-manifest-ready" in ready[0]
+
     grown = _harness_verb(
         harness_env, "grow-archive", {"attempt_id": attempt_id, "append_bytes": 64}
     )
     assert grown["path"] == "transcript.jsonl"
 
-    torn_code, torn_data, torn_err = _export_stream(
-        ["--contract", "1", "attempts", "export", attempt_id], agentctl_env
-    )
-    assert torn_code == 0, torn_err
-    torn_manifest, torn_members, _order = _read_export_tar(torn_data)
+    _harness_verb(harness_env, "release", {})
+    try:
+        data, _ = proc.communicate(timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        proc.kill()
+        raise AssertionError("held export did not finish after release") from exc
+    assert proc.returncode == 0, data[:200]
+    torn_manifest, torn_members, _order = _read_export_tar(data)
     assert documents.validate_export_manifest(torn_manifest) == []
     assert "transcript.jsonl" in _mismatches(torn_manifest, torn_members)
 
@@ -3065,7 +3103,7 @@ def test_harness_setup_rejects_a_non_boolean_started(tmp_path: Path) -> None:
     assert completed.returncode == 2
     doc = json.loads(completed.stdout)
     assert documents.validate_harness_reply(doc) == []
-    assert doc["harness"] == "1.3"
+    assert doc["harness"] == documents.HARNESS_VERSION
     assert doc["error"]["code"] == "usage"
 
 

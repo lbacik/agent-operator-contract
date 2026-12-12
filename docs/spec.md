@@ -659,7 +659,7 @@ Each row is a conformance scenario (§15).
 | Wrong `--expect-repo` on any mutation | `repository_mismatch`, nothing stored. |
 | Status during a long-held engine lock | Answers within 3 s with the last prepared state and older `observed_at`. |
 | Outcome recorded, finalization still writing | `sealed: false`; consumers do not cache; `sealed` event follows. |
-| Export of an unsealed archive while a file grows | The torn read is detected by `sha256` mismatch. |
+| Export of an unsealed archive while a file grows | The torn read is detected by a size or `sha256` mismatch. |
 | Halt (process exit by engine decision) | `halted` event recorded; Offline Read and the next start report `last_halt`. |
 | Offline Read while the container is running | Consumer refuses; producer answers `rejected` / `instance_running` if reached. |
 | Finalization fails at its boundary | The Attempt becomes a Retained Attempt in `current_attempt`; `instance.state` is `recovering`; no Claim opens until `recovery retry` or `recovery release`; neither changes the recorded verdict. |
@@ -700,17 +700,17 @@ Each engine supplies a **Conformance Harness**: an executable that runs on the h
 - Exit codes mirror the contract's classes: `0` for `ok:true`, `1` for `failed`, `2` for `usage`, `3` for `unsupported`.
 
 ```json
-{"harness": "1.3", "verb": "hold", "ok": true,
+{"harness": "1.4", "verb": "hold", "ok": true,
  "result": {"point": "before-claim", "attempt_id": null}}
 ```
 
 ```json
-{"harness": "1.3", "verb": "hold", "ok": false,
+{"harness": "1.4", "verb": "hold", "ok": false,
  "error": {"code": "unsupported", "message": "this engine cannot pause after the outcome is recorded",
            "details": {"what": "hold-point", "name": "after-outcome"}}}
 ```
 
-- `harness` is the harness protocol's `major.minor`, currently `1.3`. Version 1.2 adds the verb `set-tracker` and the `unsupported` value `tracker-state`; version 1.3 adds `setup`'s optional parameter `started` and the `unsupported` value `parameter`. A minor adds verbs or optional parameters; it never removes or retypes a field, never changes a meaning, and never makes an optional parameter required.
+- `harness` is the harness protocol's `major.minor`, currently `1.4`. Version 1.2 adds the verb `set-tracker` and the `unsupported` value `tracker-state`; version 1.3 adds `setup`'s optional parameter `started` and the `unsupported` value `parameter`; version 1.4 adds the `hold` point `during-export`. A minor adds verbs, hold points, or optional parameters; it never removes or retypes a field, never changes a meaning, and never makes an optional parameter required.
 - `verb` echoes the invoked verb. It is absent only when the invocation named no verb; a `usage` reply to an unknown verb echoes it as given.
 - The request and reply shapes below are described in prose; [`harness-request.schema.json`](../src/agent_operator_contract/schemas/harness-request.schema.json) and [`harness-reply.schema.json`](../src/agent_operator_contract/schemas/harness-reply.schema.json) are their normative machine-readable form. The examples under [`fixtures/harness/`](../src/agent_operator_contract/fixtures/harness/) and the negatives under [`fixtures/negative/`](../src/agent_operator_contract/fixtures/negative/) (`harness-request-*`, `harness-reply-*`) are checked against both the schemas and the shared library in CI, like the other documents.
 - Requests are strict and replies are lenient: a harness MUST reject unknown parameters with `usage`, so suite typos fail loudly, while the suite MUST ignore unknown `result` and `details` keys, so a minor can add fields.
@@ -750,7 +750,7 @@ The harness manages one current instance: `setup` fails with `failed` while one 
 
 - **`setup`** creates a fresh state volume and, unless `started` is `false`, starts the instance from the engine's image with its fakes: no active Attempt, Intake open. It reports the six discovery facts: the container (name or ID), the image ID (as used for Offline Read), every volume as `{name, path}` with the in-container mount path, the exec user (never `root`), the Target Repository, and the advertised Operator Capabilities. `capabilities` asks the harness to enable that subset when the engine can toggle capabilities; an engine-fixed set is reported as-is. A request the harness cannot honour answers `unsupported` with `details.what: "capability"`. `config` carries opaque engine knobs; only `native.*` keys are allowed. `started` (since 1.3) defaults to `true`. With `started: false` the harness creates the container and its fresh state volume without ever starting the engine, an **Unstarted Instance** (§12.1), and reports the same discovery facts; `repository` is the one the instance is configured with. A harness that cannot honour it answers `unsupported` with `details.what: "parameter"` and `details.name: "started"`, and the scenarios that depend on it do not run. `start-container` then starts the engine for the first time.
 - **`set-issue`** marks the fake issue `issue` (an integer `>= 1`) eligible or ineligible for selection. `title` is display text. An eligible issue that no active or Retained Attempt holds is counted and listed by `queue list` (§7.7).
-- **`hold`** pauses the next or the active Attempt at `point`. `scope` selects which: `next` holds the next Attempt even when one is active, `active` requires one (else `failed`); the default holds the active Attempt when one exists, else the next. The reply's `attempt_id` is the held Attempt, or null when the hold is armed for an Attempt that does not exist yet.
+- **`hold`** pauses the next or the active Attempt at `point`. `scope` selects which: `next` holds the next Attempt even when one is active, `active` requires one (else `failed`); the default holds the active Attempt when one exists, else the next. The reply's `attempt_id` is the held Attempt, or null when the hold is armed for an Attempt that does not exist yet. At `during-export` the hold pauses the selected Attempt's next `attempts export` mid-stream (after `manifest.json`) instead of pausing Attempt progress.
 
   | `point` | Meaning |
   | --- | --- |
@@ -758,8 +758,9 @@ The harness manages one current instance: `setup` fails with `failed` while one 
   | `after-claim` | The Attempt opens, then pauses immediately after the Claim. |
   | `native-phase` | Pauses when the active Attempt enters the native phase `phase` (required; allowed only at this point). |
   | `after-outcome` | Pauses after the outcome is recorded but before finalization completes; the archive stays unsealed. |
+  | `during-export` | Pauses the next `attempts export` after its manifest is determined but before file entries are read, until `release` (since harness 1.4). The producer signals the snapshot with a single `export-manifest-ready` line on stderr. |
 
-- **`release`** clears the hold; a paused Attempt resumes. `{released: false}` means nothing was held.
+- **`release`** clears the hold; a paused Attempt or a paused export resumes. `{released: false}` means nothing was held.
 
   Claim timing is an obligation on the suite, not on the harness. The suite expects a new Claim only after `set-issue` marks an issue eligible and a `release` follows; it never assumes that a Claim opens between two other verbs or on a bare `status` read. When it checks that no Claim opens while a Retained Attempt exists, it likewise calls `release` first, so the engine has its chance to claim. The suite never relies on `set-issue` opening a Claim before the next verb, so a scenario may arm a `hold` or a `halt` right after it. A harness may still let its engine claim earlier on its own schedule, for example on a `status` read, as the stub producer in this repository does.
 - **`finish-attempt`** drives the active Attempt to completion through the engine's normal finalization with the given native outcome, recording `reason` alongside it when given. An outcome the engine has no notion of answers `unsupported` with `details.what: "native-outcome"`. No active Attempt is `failed`.
@@ -777,7 +778,7 @@ The harness manages one current instance: `setup` fails with `failed` while one 
 - **`terminate`** sends the engine process SIGTERM: an interruption, from which the engine recovers on the next start.
 - **`stop-container`** and **`start-container`** stop and start the instance container.
 - **`halt`** arranges an engine Halt with the given `reason` (`detail` is optional human text). The engine records the halted event and `last_halt` and exits by decision (§14).
-- **`grow-archive`** appends `append_bytes` to one file of the unsealed archive: the active Attempt's, or the named `attempt_id`'s when given. The reply names the grown `path` and the `appended_bytes`. The suite exports the archive and expects the torn read of §14: content that no longer matches its manifest `sha256`.
+- **`grow-archive`** appends `append_bytes` to one file of the unsealed archive: the active Attempt's, or the named `attempt_id`'s when given. The reply names the grown `path` and the `appended_bytes`. The suite first exports the archive and expects it to validate, then holds `during-export`, starts a second export, waits for its `export-manifest-ready` stderr line (which proves the manifest snapshot is taken), runs `grow-archive` while the export is paused, releases, and expects the torn read of §14: streamed file bytes that no longer match the manifest entry by size or `sha256`. The growth lands after the manifest snapshot and before that file is streamed in the same export, so the mismatch holds even for an exporter that builds the unsealed manifest on demand. While `during-export` is held the producer MUST determine the manifest, write a single `export-manifest-ready` line to stderr (flushed), then pause before reading file entries until `release`; `manifest.json` is streamed first once the export resumes. `grow-archive` MUST be servable while the export is paused. A harness that cannot pause an export answers `unsupported` with `details.what: "hold-point"` and `details.name: "during-export"`, and the scenario does not run.
 - **`defer-publication`** arms a one-shot: the next finishing Attempt leaves its publication effect pending across the restart. Recovery finishes it before new Claims open; `instance.state` is `recovering` meanwhile, and no command changes a recorded verdict (§14). An engine whose publication is always synchronous answers `unsupported` with `details.what: "verb"`.
 - **`fail-finalization`** arms a one-shot: the next finishing Attempt fails at its finalization boundary (publication, issue release or cleanup) after its verdict is recorded and becomes a Retained Attempt (§14). It remains the `current_attempt` with `instance.state: "recovering"`; no Claim opens until an operator decides with `recovery retry` or `recovery release`. Neither command changes its recorded verdict. An engine that cannot fail its finalization answers `unsupported` with `details.what: "verb"`.
 - **`set-tracker`** (since 1.2) sets how the instance's fake tracker answers `queue list` (§7.7) until the next `set-tracker` or `teardown`. `state` is `ok`, `unavailable` or `partial`. `reason` is required with `unavailable` and forbidden otherwise; it is the `details.reason` (§4) that the following `queue list` calls answer with. `unavailable` makes the following `queue list` calls fail with `unavailable`; `partial` makes them answer `complete: false` with what the producer saw; `ok` restores whole reads. A fresh instance starts at `ok`. A state the engine cannot simulate answers `unsupported` with `details.what: "tracker-state"` and `details.name` naming the state; an engine with no such verb answers `details.what: "verb"`.

@@ -34,12 +34,13 @@ def test_harness_verbs_are_the_sixteen_spec_verbs() -> None:
     )
 
 
-def test_hold_points_are_the_four_spec_points() -> None:
+def test_hold_points_are_the_five_spec_points() -> None:
     assert documents.HOLD_POINTS == (
         "before-claim",
         "after-claim",
         "native-phase",
         "after-outcome",
+        "during-export",
     )
 
 
@@ -58,8 +59,8 @@ def test_harness_error_codes_match_the_spec_table() -> None:
     assert documents.HARNESS_EXIT_CODES == {"usage": 2, "unsupported": 3, "failed": 1}
 
 
-def test_harness_version_is_1_3() -> None:
-    assert documents.HARNESS_VERSION == "1.3"
+def test_harness_version_is_1_4() -> None:
+    assert documents.HARNESS_VERSION == "1.4"
 
 
 def _request(verb: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -147,6 +148,21 @@ def test_hold_requires_phase_exactly_for_native_phase() -> None:
             _request("hold", {"point": "before-claim", "phase": "model_running"})
         )
         != []
+    )
+
+
+def test_hold_accepts_during_export_for_mid_stream_growth() -> None:
+    assert (
+        documents.validate_harness_request(
+            _request("hold", {"point": "during-export", "scope": "active"})
+        )
+        == []
+    )
+    assert (
+        documents.validate_harness_reply(
+            _reply("hold", {"point": "during-export", "attempt_id": None})
+        )
+        == []
     )
 
 

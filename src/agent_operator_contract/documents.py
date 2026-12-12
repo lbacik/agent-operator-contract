@@ -305,7 +305,7 @@ CONTRACT_EVENTS: tuple[str, ...] = (
 )
 """Every Contract Event name of spec section 10 (``native.`` names excluded)."""
 
-HARNESS_VERSION = "1.3"
+HARNESS_VERSION = "1.4"
 """The harness protocol version the suite speaks (spec section 15.1)."""
 
 HARNESS_VERBS: tuple[str, ...] = (
@@ -336,8 +336,16 @@ HOLD_POINTS: tuple[str, ...] = (
     "after-claim",
     "native-phase",
     "after-outcome",
+    "during-export",
 )
-"""Where the ``hold`` verb can pause the next or active Attempt."""
+"""Where the ``hold`` verb can pause the next or active Attempt.
+
+``during-export`` (since harness 1.4) pauses the next ``attempts export``
+after its manifest is determined but before file entries are read, until
+``release``: the producer signals the snapshot with a single
+``export-manifest-ready`` line on stderr, the manifest is determined before
+the pause and file bytes are read after it, so a concurrent ``grow-archive``
+tears the read (spec section 14)."""
 
 CRASH_POINTS: tuple[str, ...] = (
     "between-commit-and-reply",

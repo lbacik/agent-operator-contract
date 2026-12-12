@@ -5,12 +5,15 @@ harness invocation) or `<verb>.reply.json` (the JSON document the harness
 writes to stdout for it). Extra files carry a suffix after the verb
 (`hold-native-phase.request.json`, `hold-engaged.reply.json`,
 `error-unsupported-hold-point.reply.json`). The replies speak harness
-protocol 1.3. Version 1.2 added `set-tracker` (`set-tracker.request.json`,
+protocol 1.4. Version 1.2 added `set-tracker` (`set-tracker.request.json`,
 `set-tracker-unavailable.request.json`, `set-tracker.reply.json`,
 `error-unsupported-tracker-state.reply.json`); 1.3 adds `setup`'s optional
 `started`, which creates an Unstarted Instance with `false`
 (`setup-unstarted.request.json`), and the `unsupported` value `parameter`
-for a harness that cannot honour it (`error-unsupported-parameter.reply.json`).
+for a harness that cannot honour it (`error-unsupported-parameter.reply.json`);
+1.4 adds the `hold` point `during-export`, which pauses the next
+`attempts export` after `manifest.json` so a concurrent `grow-archive` tears
+the read (`hold-during-export.request.json`).
 
 These files are the seed of the producer suite (spec section 15.1). They ship
 as package data, so a producer suite that pins this repository as a git
