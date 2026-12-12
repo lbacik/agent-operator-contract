@@ -805,8 +805,9 @@ def _maybe_count_stop_plan(state: dict[str, Any]) -> None:
         return
     now = _utc_now()
     plan["counted"] = counted + 1
+    plan["remaining"] = max(0, remaining - 1)
     plan["last_counted"] = last_id
-    if plan["counted"] >= remaining:
+    if plan["remaining"] <= 0:
         commands = state.get("commands")
         request_id = plan.get("request_id")
         if isinstance(commands, dict) and isinstance(request_id, str):

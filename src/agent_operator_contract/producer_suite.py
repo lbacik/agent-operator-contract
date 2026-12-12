@@ -2993,7 +2993,7 @@ def scenario_stop_after_restart(ctx: SuiteContext, harness_cmd: Sequence[str]) -
     if outcome is not None or snapshot is None:
         return outcome or ScenarioOutcome(scenario_id, "failed", "no status after finalizing")
     plan = snapshot["intake"]["stop_plan"]
-    if not isinstance(plan, dict) or plan.get("remaining") != 2 or plan.get("counted") != 1:
+    if not isinstance(plan, dict) or plan.get("remaining") != 1 or plan.get("counted") != 1:
         return ScenarioOutcome(
             scenario_id, "failed", f"the plan must count one of two, got {plan!r}"
         )
@@ -3032,7 +3032,7 @@ def scenario_stop_after_restart(ctx: SuiteContext, harness_cmd: Sequence[str]) -
     if outcome is not None or snapshot is None:
         return outcome or ScenarioOutcome(scenario_id, "failed", "no status after startup")
     plan = snapshot["intake"]["stop_plan"]
-    if not isinstance(plan, dict) or plan.get("remaining") != 2 or plan.get("counted") != 1:
+    if not isinstance(plan, dict) or plan.get("remaining") != 1 or plan.get("counted") != 1:
         return ScenarioOutcome(
             scenario_id, "failed", f"the counter must survive the restart, got {plan!r}"
         )
