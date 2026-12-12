@@ -335,6 +335,72 @@ def test_stub_resume_supersedes_a_pending_stop_plan(tmp_path: Path) -> None:
     )
 
 
+def test_stub_stop_after_counts_down_remaining(tmp_path: Path) -> None:
+    """``stop --after 2`` decrements ``remaining`` as finalized Attempts count."""
+
+    agentctl_env, harness_env = _stub_stack(tmp_path)
+    _stub_claim(agentctl_env, harness_env, 111)
+    planned = _run_agentctl(
+        [
+            "--contract",
+            "1",
+            "stop",
+            "--after",
+            "2",
+            "--request-id",
+            "req-stop-after-count",
+            "--expect-repo",
+            "example-owner/example-repo",
+        ],
+        agentctl_env,
+    )
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    assert json.loads(planned.stdout)["result"]["command"]["acknowledgement"] == "accepted"
+
+    _harness_verb(harness_env, "finish-attempt", {"native_outcome": "complete"})
+    _harness_verb(harness_env, "set-issue", {"issue": 111, "eligible": False})
+    snapshot = _status(agentctl_env)
+    intake = snapshot["intake"]
+    assert isinstance(intake, dict)
+    plan = intake["stop_plan"]
+    assert isinstance(plan, dict)
+    assert plan["remaining"] == 1
+    assert plan["counted"] == 1
+    assert intake["state"] == "open"
+    assert (
+        json.loads(_command("req-stop-after-count", agentctl_env).stdout)["result"]["command"][
+            "acknowledgement"
+        ]
+        == "accepted"
+    )
+
+    _harness_verb(harness_env, "stop-container", {})
+    _harness_verb(harness_env, "start-container", {})
+    _harness_verb(harness_env, "release", {})
+    snapshot = _status(agentctl_env)
+    intake = snapshot["intake"]
+    assert isinstance(intake, dict)
+    plan = intake["stop_plan"]
+    assert isinstance(plan, dict)
+    assert plan["remaining"] == 1
+    assert plan["counted"] == 1
+    assert intake["state"] == "open"
+
+    _stub_claim(agentctl_env, harness_env, 112)
+    _harness_verb(harness_env, "finish-attempt", {"native_outcome": "complete"})
+    snapshot = _status(agentctl_env)
+    intake = snapshot["intake"]
+    assert isinstance(intake, dict)
+    assert intake["stop_plan"] is None
+    assert intake["state"] == "closed"
+    assert (
+        json.loads(_command("req-stop-after-count", agentctl_env).stdout)["result"]["command"][
+            "acknowledgement"
+        ]
+        == "completed"
+    )
+
+
 def _next_issue(
     issue: int, request_id: str, env: dict[str, str]
 ) -> subprocess.CompletedProcess[str]:
